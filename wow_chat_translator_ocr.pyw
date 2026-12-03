@@ -36,6 +36,12 @@ WoW 채팅 실시간 번역 오버레이 (OCR 캡처판, v3-ocr)
      "자동 클릭(연타)" 메뉴에서 바꿀 수 있고, 재시작 시 항상 꺼진 상태로
      시작합니다 (오작동 방지).
 
+ v3.2: 외국어 원문 즉시 표시 → 번역 도착 시 교체 / 느리면 구글 임시번역 먼저(⚡) / 단계별 시간 표시(디버그)
+ v3.1 추가 기능 (우클릭 메뉴):
+  * 번역 설정: 번역 캐시 / 용어집 / 번역 톤 / 주변 대화 문맥 / 중복 도배 병합 / 닉네임 오탈자 보정
+  * 채팅창 영역 → 영역별 OCR 전처리·미리보기 (확대 배율, 이진화, 반전, 자동 배율 찾기)
+  * 프로그램: 업데이트 확인(GitHub), 버전 관리/되돌리기(versions/ 폴더), 설정 백업 내보내기/가져오기
+
 주의:
   * OCR 인식률은 게임 폰트/배경/글자색에 따라 편차가 있습니다. 오탈자가 섞여
     들어올 수 있고, 이 경우 문장 파싱에 실패한 줄은 그냥 무시됩니다.
@@ -57,7 +63,7 @@ import threading
 import html
 import unicodedata
 import requests
-from collections import deque
+from collections import deque, OrderedDict
 from concurrent.futures import ThreadPoolExecutor, Future, TimeoutError as FuturesTimeoutError
 import queue
 
@@ -70,12 +76,13 @@ except Exception:
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QListWidget, QListWidgetItem, QFileDialog, QMenu, QSizeGrip, QInputDialog,
-    QPushButton, QLineEdit, QStyledItemDelegate, QColorDialog, QFontDialog, QComboBox
+    QPushButton, QLineEdit, QStyledItemDelegate, QColorDialog, QFontDialog, QComboBox,
+    QDialog, QDoubleSpinBox, QCheckBox, QMessageBox, QPlainTextEdit
 )
-from PySide6.QtCore import Qt, QThread, QObject, Signal, QSettings, QPoint, QSize, QRect
+from PySide6.QtCore import Qt, QThread, QObject, Signal, QSettings, QPoint, QSize, QRect, QTimer
 from PySide6.QtGui import (
     QColor, QAction, QActionGroup, QPainter, QPen, QTextDocument,
-    QAbstractTextDocumentLayout, QFont, QFontDatabase,
+    QAbstractTextDocumentLayout, QFont, QFontDatabase, QImage, QPixmap,
 )
 
 from langdetect import detect_langs, DetectorFactory
@@ -357,6 +364,368 @@ SENDER_HILITE_ROLE = Qt.UserRole + 1  # 리스트 항목에 저장하는 (start,
 SETTINGS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".wow_chat_translator")
 os.makedirs(SETTINGS_DIR, exist_ok=True)
 SETTINGS_PATH = os.path.join(SETTINGS_DIR, "settings_ocr.ini")
+
+# ==================================================================
+# 버전 / 자동 업데이트 / 롤백 / 설정 백업 / 용어집 / 전처리 공통 helper
+# ==================================================================
+APP_VERSION = "3.2.0"
+GITHUB_REPO = "tunup001-bot/wow-chat-translator"
+GITHUB_BRANCH = "main"
+GITHUB_FILE = "wow_chat_translator_ocr.pyw"
+GITHUB_RAW_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{GITHUB_BRANCH}/{GITHUB_FILE}"
+# 저장소의 versions/ 폴더에 올려둔 과거 버전 목록 (롤백용, 파일명: wow_chat_translator_ocr_v3.0.0.pyw)
+GITHUB_VERSIONS_API = f"https://api.github.com/repos/{GITHUB_REPO}/contents/versions?ref={GITHUB_BRANCH}"
+SCRIPT_PATH = os.path.abspath(__file__)
+SCRIPT_DIR = os.path.dirname(SCRIPT_PATH)
+VERSIONS_DIR = os.path.join(SCRIPT_DIR, "versions")        # 로컬 버전 보관함 (업데이트/롤백 직전 자동 백업)
+GLOSSARY_PATH = os.path.join(SETTINGS_DIR, "glossary.txt")
+BACKUP_DIR = os.path.join(SETTINGS_DIR, "backups")
+VERSION_FILE_RE = re.compile(r'^wow_chat_translator_ocr_v(\d+(?:\.\d+)*)(?:_(.+))?\.pyw$')
+_APP_VERSION_RE = re.compile(r'^APP_VERSION\s*=\s*["\']([0-9][0-9.]*)["\']', re.M)
+
+
+def parse_version(v: str):
+    try:
+        return tuple(int(p) for p in str(v).strip().lstrip("vV").split("."))
+    except Exception:
+        return (0,)
+
+
+def extract_version_from_source(src: str):
+    m = _APP_VERSION_RE.search(src or "")
+    return m.group(1) if m else None
+
+
+def validate_python_source(src: str, require_version: bool = True):
+    """내려받은 코드가 문법적으로 온전한지 확인. (ok, 버전 또는 사유)
+    require_version=False: APP_VERSION 이 없던 옛 버전으로 되돌릴 때 사용."""
+    try:
+        compile(src, "update.pyw", "exec")
+    except Exception as e:
+        return False, f"문법 오류: {e}"
+    ver = extract_version_from_source(src)
+    if not ver and require_version:
+        return False, "APP_VERSION을 찾을 수 없음 (올바른 파일이 아님)"
+    ver = ver or "0.0.0"
+    if "class ChatOverlayWidget" not in src or "def main" not in src:
+        return False, "프로그램 본체가 아닌 파일"
+    return True, ver
+
+
+def fetch_text(url: str, timeout: float = 15.0) -> str:
+    sep = "&" if "?" in url else "?"
+    resp = requests.get(f"{url}{sep}_={int(time.time())}", timeout=timeout,
+                        headers={"Cache-Control": "no-cache", "User-Agent": "wow-chat-translator-updater"})
+    resp.raise_for_status()
+    resp.encoding = "utf-8"
+    return resp.text
+
+
+def list_local_versions():
+    """versions/ 폴더의 보관 버전: [(버전문자열, 경로, 수정시각)] 최신순."""
+    out = []
+    try:
+        for fn in os.listdir(VERSIONS_DIR):
+            m = VERSION_FILE_RE.match(fn)
+            if m:
+                p = os.path.join(VERSIONS_DIR, fn)
+                out.append((m.group(1), p, os.path.getmtime(p)))
+    except FileNotFoundError:
+        pass
+    out.sort(key=lambda t: (parse_version(t[0]), t[2]), reverse=True)
+    return out
+
+
+def backup_current_version(tag: str = ""):
+    """현재 실행 중인 파일을 versions/ 에 버전명으로 복사. 같은 버전이 이미 있으면 덮어쓰지 않고 _2, _3 ... 로 보관."""
+    os.makedirs(VERSIONS_DIR, exist_ok=True)
+    base = f"wow_chat_translator_ocr_v{APP_VERSION}"
+    if tag:
+        base += f"_{tag}"
+    dst = os.path.join(VERSIONS_DIR, base + ".pyw")
+    n = 2
+    with open(SCRIPT_PATH, "rb") as f:
+        cur = f.read()
+    while os.path.exists(dst):
+        with open(dst, "rb") as f:
+            if f.read() == cur:
+                return dst  # 내용이 같은 백업이 이미 있음
+        dst = os.path.join(VERSIONS_DIR, f"{base}_{n}.pyw")
+        n += 1
+    with open(dst, "wb") as f:
+        f.write(cur)
+    return dst
+
+
+def install_source_over_self(src: str, backup_tag: str = "", require_version: bool = True,
+                             known_version: str = ""):
+    """현재 파일을 versions/에 백업한 뒤 src로 교체. 교체 도중 끊겨도 원본이 안 깨지게 임시파일→replace."""
+    ok, info = validate_python_source(src, require_version)
+    if not ok:
+        raise RuntimeError(info)
+    if info == "0.0.0" and known_version:
+        info = known_version
+    backup_current_version(backup_tag)
+    tmp = SCRIPT_PATH + ".new"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(src)
+    os.replace(tmp, SCRIPT_PATH)
+    # 이 버전도 보관함에 남겨 둔다 (나중에 롤백 후보가 되도록)
+    try:
+        os.makedirs(VERSIONS_DIR, exist_ok=True)
+        keep = os.path.join(VERSIONS_DIR, f"wow_chat_translator_ocr_v{info}.pyw")
+        if not os.path.exists(keep):
+            with open(keep, "w", encoding="utf-8", newline="\n") as f:
+                f.write(src)
+    except Exception:
+        pass
+    return info
+
+
+def restart_self():
+    """새 프로세스로 자기 자신을 다시 실행하고 현재 프로세스는 종료."""
+    import subprocess
+    exe = sys.executable
+    if sys.platform == "win32" and exe.lower().endswith("python.exe"):
+        pw = exe[:-10] + "pythonw.exe"
+        if os.path.exists(pw):
+            exe = pw
+    try:
+        subprocess.Popen([exe, SCRIPT_PATH], cwd=SCRIPT_DIR, close_fds=True)
+    except Exception:
+        return False
+    return True
+
+
+# ---- 설정 백업(JSON) ----
+def _qt_to_jsonable(v):
+    if isinstance(v, QPoint):
+        return {"__t": "QPoint", "x": v.x(), "y": v.y()}
+    if isinstance(v, QSize):
+        return {"__t": "QSize", "w": v.width(), "h": v.height()}
+    if isinstance(v, QColor):
+        return {"__t": "QColor", "v": v.name()}
+    if isinstance(v, (str, int, float, bool)) or v is None:
+        return v
+    if isinstance(v, (list, tuple)):
+        return {"__t": "list", "v": [_qt_to_jsonable(i) for i in v]}
+    return {"__t": "str", "v": str(v)}
+
+
+def _jsonable_to_qt(v):
+    if isinstance(v, dict) and "__t" in v:
+        t = v["__t"]
+        if t == "QPoint":
+            return QPoint(int(v["x"]), int(v["y"]))
+        if t == "QSize":
+            return QSize(int(v["w"]), int(v["h"]))
+        if t == "QColor":
+            return QColor(v["v"])
+        if t == "list":
+            return [_jsonable_to_qt(i) for i in v["v"]]
+        return v.get("v", "")
+    return v
+
+
+SECRET_SETTING_KEYS = {"gemini_api_key"}
+
+
+def export_settings_json(settings: QSettings, path: str, include_secrets: bool = False):
+    import json
+    settings.sync()
+    data = {}
+    for k in settings.allKeys():
+        if k in SECRET_SETTING_KEYS and not include_secrets:
+            continue
+        data[k] = _qt_to_jsonable(settings.value(k))
+    payload = {"app": "wow_chat_translator_ocr", "version": APP_VERSION,
+               "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"), "settings": data}
+    glossary = ""
+    try:
+        with open(GLOSSARY_PATH, "r", encoding="utf-8") as f:
+            glossary = f.read()
+    except Exception:
+        pass
+    payload["glossary"] = glossary
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    return len(data)
+
+
+def import_settings_json(settings: QSettings, path: str):
+    import json
+    with open(path, "r", encoding="utf-8") as f:
+        payload = json.load(f)
+    if payload.get("app") != "wow_chat_translator_ocr":
+        raise ValueError("이 프로그램의 설정 백업 파일이 아닙니다")
+    data = payload.get("settings", {})
+    for k, v in data.items():
+        settings.setValue(k, _jsonable_to_qt(v))
+    settings.sync()
+    if payload.get("glossary"):
+        os.makedirs(os.path.dirname(GLOSSARY_PATH), exist_ok=True)
+        with open(GLOSSARY_PATH, "w", encoding="utf-8") as f:
+            f.write(payload["glossary"])
+    return len(data)
+
+
+# ---- 용어집 ----
+def load_glossary_text() -> str:
+    try:
+        with open(GLOSSARY_PATH, "r", encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        return ""
+    except Exception:
+        return ""
+
+
+def save_glossary_text(text: str):
+    os.makedirs(os.path.dirname(GLOSSARY_PATH), exist_ok=True)
+    with open(GLOSSARY_PATH, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def parse_glossary(text: str):
+    """'원문약어 = 한국어 뜻' 줄들을 [(원문, 뜻)] 로. '#'으로 시작하는 줄은 주석."""
+    pairs = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if k and v:
+            pairs.append((k, v))
+    return pairs
+
+
+def norm_for_cache(msg: str) -> str:
+    return re.sub(r"\s+", " ", (msg or "").strip().lower())
+
+
+# ---- OCR 전처리 (영역별 프로필 공통) ----
+OCR_MODES = [("default", "기본(전역 설정 따름)"), ("gray", "흑백+대비"),
+             ("otsu", "Otsu 이진화"), ("adaptive", "적응형 이진화(OpenCV)")]
+
+
+def _otsu_from_hist(histogram):
+    total = sum(histogram)
+    if total == 0:
+        return 127
+    sum_total = sum(i * h for i, h in enumerate(histogram))
+    sum_b = w_b = 0.0
+    max_var, thr = -1.0, 127
+    for i, h in enumerate(histogram):
+        w_b += h
+        if w_b == 0:
+            continue
+        w_f = total - w_b
+        if w_f == 0:
+            break
+        sum_b += i * h
+        m_b = sum_b / w_b
+        m_f = (sum_total - sum_b) / w_f
+        var = w_b * w_f * (m_b - m_f) ** 2
+        if var > max_var:
+            max_var, thr = var, i
+    return thr
+
+
+def preprocess_for_ocr(img, scale: float = 2.0, mode: str = "default",
+                       invert: bool = False, use_cv2_default: bool = False):
+    """(색 보존용 확대 이미지, OCR용 가공 이미지) 반환. scale=2.0/mode=default/invert=False면 기존 동작과 동일."""
+    w, h = img.size
+    nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+    color_img = img.resize((nw, nh), Image.LANCZOS)
+    gray = ImageOps.autocontrast(ImageOps.grayscale(color_img))
+    m = mode
+    if m == "default":
+        m = "adaptive" if (use_cv2_default and CV2_OK) else "gray"
+    out = gray
+    if m == "adaptive" and CV2_OK:
+        try:
+            out = Image.fromarray(cv2.adaptiveThreshold(
+                np.array(gray), 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 11, 2))
+        except Exception:
+            out = gray
+    elif m == "otsu":
+        t = _otsu_from_hist(gray.histogram())
+        out = gray.point(lambda p, t=t: 255 if p > t else 0)
+    if invert:
+        out = ImageOps.invert(out)
+    return color_img, out
+
+
+# ---- 닉네임 오탈자 보정 ----
+_OCR_CONFUSE = str.maketrans({"0": "o", "1": "l", "i": "l", "I": "l", "|": "l", "!": "l",
+                              "5": "s", "8": "b", "6": "g", "2": "z"})
+
+
+def _name_skeleton(name: str) -> str:
+    s = (name or "").lower().translate(_OCR_CONFUSE)
+    return s.replace("rn", "m").replace("vv", "w")
+
+
+class NicknameCorrector:
+    """자주 본 닉네임을 기억해 두고, OCR이 한두 글자 틀리게 읽은 이름을 원래 이름으로 되돌림."""
+    MIN_COUNT_FOR_TARGET = 2
+    FUZZY_THRESHOLD = 0.88
+
+    def __init__(self):
+        self.count = {}      # lower -> 횟수
+        self.display = {}    # lower -> 표시용 원형(대소문자 유지)
+        self.skel = {}       # skeleton -> lower
+        self.corrected = 0
+
+    def seed(self, names):
+        for n in names:
+            k = n.lower()
+            if k not in self.count:
+                self.count[k] = 5
+                self.display[k] = n
+                self.skel.setdefault(_name_skeleton(k), k)
+
+    def correct(self, name: str) -> str:
+        if not name or len(name) < 3:
+            return name
+        k = name.lower()
+        if k in self.count:
+            self.count[k] += 1
+            if self.count[k] >= 3 and k not in self.display:
+                self.display[k] = name
+            self.display.setdefault(k, name)
+            return name
+        sk = _name_skeleton(k)
+        tgt = self.skel.get(sk)
+        if tgt and self.count.get(tgt, 0) >= self.MIN_COUNT_FOR_TARGET:
+            self.corrected += 1
+            return self.display.get(tgt, tgt)
+        if len(k) >= 5:
+            best, best_r = None, 0.0
+            sm = difflib.SequenceMatcher(None)
+            sm.set_seq2(k)
+            for cand, cnt in self.count.items():
+                if cnt < 3 or abs(len(cand) - len(k)) > 1:
+                    continue
+                sm.set_seq1(cand)
+                if sm.real_quick_ratio() < self.FUZZY_THRESHOLD or sm.quick_ratio() < self.FUZZY_THRESHOLD:
+                    continue
+                r = sm.ratio()
+                if r > best_r:
+                    best, best_r = cand, r
+            if best and best_r >= self.FUZZY_THRESHOLD:
+                self.corrected += 1
+                return self.display.get(best, best)
+        self.count[k] = 1
+        self.display[k] = name
+        self.skel.setdefault(sk, k)
+        if len(self.count) > 1500:
+            for kk in [x for x, c in self.count.items() if c <= 1][:500]:
+                self.count.pop(kk, None)
+                self.display.pop(kk, None)
+        return name
+
 
 
 def get_settings() -> QSettings:
@@ -901,10 +1270,16 @@ class OcrCaptureThread(QThread):
 
     def __init__(self, region: dict, interval: float = 0.5, tesseract_cmd: str = "",
                  ocr_langs=None, use_cv2_threshold: bool = False,
-                 min_msg_conf: float = None):
+                 min_msg_conf: float = None, profile=None):
         super().__init__()
         self.min_msg_conf = self.MIN_MSG_CONFIDENCE if min_msg_conf is None else min_msg_conf
-        self.region = region
+        # 영역 dict에는 전처리 프로필(scale/mode/invert)이 같이 들어있으므로 캡처 좌표만 추림
+        self.region = {k: region[k] for k in ("left", "top", "width", "height")}
+        prof = profile or {}
+        self.scale = float(prof.get("scale", 2.0) or 2.0)
+        self.mode = str(prof.get("mode", "default") or "default")
+        self.invert = bool(prof.get("invert", False))
+        self.last_ocr_ms = 0
         self.interval = interval
         self._running = True
         self.ocr_langs = list(ocr_langs) if ocr_langs else list(TESSERACT_LANG_REQUIRED)
@@ -967,10 +1342,13 @@ class OcrCaptureThread(QThread):
                 prev_small = small
 
                 if changed or (time.monotonic() - last_ocr_ts) >= self.FORCE_OCR_INTERVAL:
-                    color_img = img.resize((w * 2, h * 2), Image.LANCZOS)  # OCR과 동일한 좌표계(2배 업스케일), 색 보존용
-                    ocr_img = self._preprocess(color_img)
+                    # 영역별 프로필(확대 배율/이진화/반전) 적용. 기본값(2.0/default/False)이면 예전과 동일.
+                    _t_ocr0 = time.monotonic()
+                    color_img, ocr_img = preprocess_for_ocr(
+                        img, self.scale, self.mode, self.invert, self.use_cv2_threshold)
                     text, sender_colors = self._extract_confident_text(ocr_img, color_img, lang_string)
                     last_ocr_ts = time.monotonic()
+                    self.last_ocr_ms = int((last_ocr_ts - _t_ocr0) * 1000)
                     if text.strip():
                         self.text_captured.emit(text)
                     if sender_colors:
@@ -1880,12 +2258,29 @@ class TokenBucket:
 class TranslateManager(QObject):
     # msg_id, channel, sender, original, translated, lang_name, lang_code
     result_ready = Signal(int, str, str, str, str, str, str)
+    draft_ready = Signal(int, str, str, str, str, str, str)  # 임시(구글) 번역 - 나중에 result_ready로 교체됨
     reverse_ready = Signal(str, str, bool, str)  # ko_text, translated_text(실패시 빈 문자열), auto_sent, 채널 접두어
     engine_error = Signal(str)
 
     def __init__(self, max_workers: int = 4, gemini_api_key: str = "",
-                 gemini_tier: str = "free", gemini_model: str = ""):
+                 gemini_tier: str = "free", gemini_model: str = "",
+                 tone: str = "game", glossary_text: str = "", neighbor_ctx: int = 3,
+                 use_cache: bool = True, quick_draft_delay: float = 0.9):
         super().__init__()
+        self.quick_draft_delay = quick_draft_delay   # Gemini가 이 시간(초) 안에 못 답하면 구글 임시번역을 먼저 표시 (0=끔)
+        self._race_executor = ThreadPoolExecutor(max_workers=12)
+        self.tone = tone if tone in ("game", "neutral") else "game"
+        self.neighbor_ctx_n = max(0, min(5, int(neighbor_ctx)))
+        self.use_cache = use_cache
+        self._cache = OrderedDict()
+        self._cache_lock = threading.Lock()
+        self.cache_hits = 0
+        self.CACHE_MAX = 3000
+        self._recent_lines = deque(maxlen=12)   # (시각, 닉네임, 문장) - 채널 전체 최근 대화
+        self._recent_lock = threading.Lock()
+        self._glossary_pairs = []
+        self._glossary_prompt = ""
+        self.set_glossary(glossary_text)
         self.gemini_model = (gemini_model or "").strip() or GEMINI_MODEL
         self.gemini_tier = "free"
         self._executor = ThreadPoolExecutor(max_workers=max_workers)
@@ -1928,6 +2323,89 @@ class TranslateManager(QObject):
             self._gemini_bucket = TokenBucket(capacity=5, refill_rate=0.5)
         self._gemini_cooldown_until = 0.0
 
+    # ---- 용어집 / 톤 / 캐시 / 주변 대화 ----
+    NEIGHBOR_CTX_TTL = 60.0
+    NEIGHBOR_CTX_CHARS = 100
+
+    def set_glossary(self, text: str):
+        self._glossary_pairs = parse_glossary(text)
+        if self._glossary_pairs:
+            lines = "\n".join(f"{k} = {v}" for k, v in self._glossary_pairs[:300])
+            self._glossary_prompt = (
+                "\n\n[사용자 용어집] 아래 표기가 문장에 나오면 반드시 이 뜻으로 번역해 "
+                "(대소문자 무시):\n" + lines)
+        else:
+            self._glossary_prompt = ""
+        self.clear_cache()
+
+    def set_tone(self, tone: str):
+        self.tone = tone if tone in ("game", "neutral") else "game"
+        self.clear_cache()
+
+    def clear_cache(self):
+        with self._cache_lock:
+            self._cache.clear()
+
+    def cache_stats(self):
+        with self._cache_lock:
+            return self.cache_hits, len(self._cache)
+
+    def _sys_prompt(self, batch: bool) -> str:
+        base = GEMINI_BATCH_SYSTEM_PROMPT if batch else GEMINI_SYSTEM_PROMPT
+        extra = ""
+        if self.tone == "neutral":
+            extra += ("\n\n[말투 지정] 게이머 은어·반말체 대신 담백하고 중립적인 표준 한국어(해요체)로 번역해. "
+                      "과한 구어체/유행어는 쓰지 마.")
+        extra += ("\n\n입력 문장 뒤에 `<<주변대화: 닉네임: 말 / ...>>`가 붙어 있으면 같은 채팅창에서 "
+                  "방금 오간 다른 사람들의 말이야. 짧은 대답(예: ya, no thx)의 뜻을 파악하는 문맥으로만 쓰고 "
+                  "절대 번역해서 출력하지 마.")
+        return base + self._glossary_prompt + extra
+
+    def _glossary_lookup(self, msg: str):
+        key = norm_for_cache(msg)
+        for k, v in self._glossary_pairs:
+            if norm_for_cache(k) == key:
+                return v
+        return None
+
+    def _cache_key(self, msg: str, nctx):
+        norm = norm_for_cache(msg)
+        sig = ""
+        if nctx and len(norm.split()) <= 3:
+            sig = "|".join(norm_for_cache(c) for c in nctx[-2:])   # 짧은 답변은 앞뒤 대화에 따라 뜻이 달라짐
+        return (self.tone, norm, sig)
+
+    def _cache_get(self, key):
+        if not self.use_cache:
+            return None
+        with self._cache_lock:
+            v = self._cache.get(key)
+            if v is not None:
+                self._cache.move_to_end(key)
+                self.cache_hits += 1
+            return v
+
+    def _cache_put(self, key, value):
+        if not self.use_cache:
+            return
+        with self._cache_lock:
+            self._cache[key] = value
+            self._cache.move_to_end(key)
+            while len(self._cache) > self.CACHE_MAX:
+                self._cache.popitem(last=False)
+
+    def _take_neighbor_context(self, sender: str, msg: str):
+        """같은 채팅창에서 최근 60초 안에 오간 '다른 사람'의 말 N개를 돌려주고 이번 줄을 기록."""
+        now = time.monotonic()
+        me = (sender or "").strip().lower()
+        with self._recent_lock:
+            ctx = [f"{s}: {m}"[: self.NEIGHBOR_CTX_CHARS]
+                   for t, s, m in self._recent_lines
+                   if now - t <= self.NEIGHBOR_CTX_TTL and (s or "").strip().lower() != me]
+            self._recent_lines.append((now, sender, msg))
+        n = self.neighbor_ctx_n
+        return ctx[-n:] if n > 0 else []
+
     SENDER_CTX_MAX = 3      # 문맥으로 붙일 같은 사람의 직전 발언 최대 개수
     SENDER_CTX_TTL = 90.0   # 이 시간(초)이 지난 발언은 문맥에서 제외
     SENDER_CTX_CHARS = 160  # 문맥 한 줄당 최대 글자 수
@@ -1956,7 +2434,8 @@ class TranslateManager(QObject):
         if self._stopped:
             return
         ctx = self._take_sender_context(sender, msg)
-        self._executor.submit(self._translate_job, msg_id, channel, sender, msg, ctx)
+        nctx = self._take_neighbor_context(sender, msg)
+        self._executor.submit(self._translate_job, msg_id, channel, sender, msg, ctx, nctx)
 
     def submit_reverse(self, ko_text: str, target_code: str, target_name: str, prefix: str = ""):
         if self._stopped:
@@ -2071,7 +2550,7 @@ class TranslateManager(QObject):
                 f"https://generativelanguage.googleapis.com/v1beta/models/{self.gemini_model}:generateContent",
                 params={"key": self.gemini_api_key},
                 json={
-                    "system_instruction": {"parts": [{"text": system_prompt or GEMINI_SYSTEM_PROMPT}]},
+                    "system_instruction": {"parts": [{"text": system_prompt or self._sys_prompt(False)}]},
                     "contents": [{"parts": [{"text": msg}]}],
                 },
                 timeout=15,
@@ -2126,7 +2605,7 @@ class TranslateManager(QObject):
                 )
                 self._gem_batch_thread.start()
 
-    def _gemini_batched(self, msg: str, ctx=None):
+    def _gemini_batched(self, msg: str, ctx=None, nctx=None):
         """메시지를 일괄 큐에 넣고 결과를 기다림. 동시에 몰린 메시지들은 한
         번의 API 요청으로 같이 번역됨. 실패하면 None(→ 기존 폴백 체인)."""
         if not self.gemini_api_key:
@@ -2141,6 +2620,9 @@ class TranslateManager(QObject):
             # 같은 닉네임의 앞선 말은 문맥 참고용으로만 붙임 (번역 대상은 msg 하나)
             prev = " / ".join(c.replace("\n", " ")[: self.SENDER_CTX_CHARS] for c in ctx)
             text = f"{msg} <<앞선말: {prev}>>"
+        if nctx:
+            near = " / ".join(c.replace("\n", " ") for c in nctx)
+            text = f"{text} <<주변대화: {near}>>"
         self._gem_batch_queue.put((text, fut))
         try:
             return fut.result(timeout=25)
@@ -2158,7 +2640,7 @@ class TranslateManager(QObject):
                 # 요청 한도에 걸려 기다리는 동안 새 메시지는 큐에 계속 쌓이고,
                 # 풀리는 순간 한꺼번에 묶여 나감(많이 밀릴수록 한 번에 더 많이 처리).
                 self._gemini_bucket.wait_for_token()
-                time.sleep(0.12)  # 거의 동시에 도착한 메시지들을 같이 담기 위한 짧은 대기
+                time.sleep(0.04)  # 거의 동시에 도착한 메시지들을 같이 담기 위한 짧은 대기 (지연을 줄이려고 0.12→0.04)
                 batch = [first]
                 while len(batch) < GEMINI_BATCH_MAX:
                     try:
@@ -2181,7 +2663,7 @@ class TranslateManager(QObject):
                     f"{i + 1}|{m.replace(chr(10), ' ')}" for i, m in enumerate(msgs)
                 )
                 raw = self._translate_gemini(
-                    numbered, system_prompt=GEMINI_BATCH_SYSTEM_PROMPT, _skip_throttle=True
+                    numbered, system_prompt=self._sys_prompt(True), _skip_throttle=True
                 )
                 results = parse_numbered_translations(raw, len(msgs))
         except Exception:
@@ -2193,7 +2675,30 @@ class TranslateManager(QObject):
             if not fut.done():
                 fut.set_result(results.get(i + 1))
 
-    def _translate_job(self, msg_id, channel, sender, msg, ctx=None):
+    def _race_translate(self, msg_id, channel, sender, msg, ctx, nctx, lang_code_raw, lang_name, lang_code):
+        """Gemini(고품질)를 기본으로 쓰되, quick_draft_delay 초 안에 답이 없으면 구글 번역을 먼저 화면에
+        임시 표시(draft_ready)하고, Gemini 답이 오면 그걸로 교체한다. Gemini가 실패하면 임시 번역이 최종이 된다."""
+        import concurrent.futures as _cf
+        delay = self.quick_draft_delay
+        if delay <= 0 or not self.gemini_api_key:
+            return (self._gemini_batched(msg, ctx, nctx) or self._translate_google(msg)
+                    or self._translate_mymemory(msg, lang_code_raw))
+        fut = self._race_executor.submit(self._gemini_batched, msg, ctx, nctx)
+        try:
+            res = fut.result(timeout=delay)
+            return res or self._translate_google(msg) or self._translate_mymemory(msg, lang_code_raw)
+        except _cf.TimeoutError:
+            pass
+        draft = self._translate_google(msg) or self._translate_mymemory(msg, lang_code_raw)
+        if draft and not is_ignore_marker(draft) and not self._stopped:
+            self.draft_ready.emit(msg_id, channel, sender, msg, draft, lang_name, lang_code)
+        try:
+            res = fut.result(timeout=27)
+        except Exception:
+            res = None
+        return res or draft
+
+    def _translate_job(self, msg_id, channel, sender, msg, ctx=None, nctx=None):
         translated = msg
         lang_name = ""
         lang_code = ""
@@ -2201,18 +2706,28 @@ class TranslateManager(QObject):
             if not is_korean(msg):
                 lang_code_raw, lang_name = detect_lang_code_and_name(msg)
                 lang_code = lang_code_raw or ""
-                slang = local_slang_translate(msg)
-                if slang:
+                gl = self._glossary_lookup(msg)
+                slang = None if gl else local_slang_translate(msg)
+                if gl:
+                    translated = gl  # 사용자 용어집과 문장이 통째로 일치 -> API 호출 없이 즉시
+                elif slang:
                     translated = slang  # API 호출 없이 즉시 번역
                 else:
-                    result = (self._gemini_batched(msg, ctx) or self._translate_google(msg)
-                              or self._translate_mymemory(msg, lang_code_raw))
-                    if not result:
-                        translated = TRANSLATE_FAILED   # 번역 못 함 -> 원문(잡음일 수 있음)도 안 보여줌
-                    elif is_ignore_marker(result):
-                        translated = TRANSLATE_IGNORE   # 회화가 아님
+                    ckey = self._cache_key(msg, nctx)
+                    cached = self._cache_get(ckey)
+                    if cached is not None:
+                        translated = cached   # 같은 문장(도배 등)은 API 재호출 없이 재사용
                     else:
-                        translated = result
+                        result = self._race_translate(msg_id, channel, sender, msg, ctx, nctx,
+                                                      lang_code_raw, lang_name, lang_code)
+                        if not result:
+                            translated = TRANSLATE_FAILED   # 번역 못 함 -> 원문(잡음일 수 있음)도 안 보여줌
+                        elif is_ignore_marker(result):
+                            translated = TRANSLATE_IGNORE   # 회화가 아님
+                            self._cache_put(ckey, translated)
+                        else:
+                            translated = result
+                            self._cache_put(ckey, translated)
         except Exception:
             translated = TRANSLATE_FAILED
         if not self._stopped:
@@ -2276,11 +2791,415 @@ class TranslateManager(QObject):
         self._stopped = True
         self._executor.shutdown(wait=False, cancel_futures=True)
         self._blocking_call_executor.shutdown(wait=False, cancel_futures=True)
+        self._race_executor.shutdown(wait=False, cancel_futures=True)
 
 
 # ------------------------------------------------------------------
 # 통합 오버레이 위젯
 # ------------------------------------------------------------------
+# ==================================================================
+# 백그라운드 작업 / 전처리 프로필 대화상자 / 버전 관리 대화상자
+# ==================================================================
+class FuncWorker(QThread):
+    """함수를 별도 스레드에서 실행하고 (결과, 오류문자열)을 done 시그널로 돌려줌."""
+    done = Signal(object, str)
+
+    def __init__(self, fn, parent=None):
+        super().__init__(parent)
+        self._fn = fn
+
+    def run(self):
+        try:
+            self.done.emit(self._fn(), "")
+        except Exception as e:
+            self.done.emit(None, str(e) or e.__class__.__name__)
+
+
+_LIVE_WORKERS = []
+
+
+def start_worker(fn, slot):
+    """대화상자가 먼저 닫혀도 스레드가 같이 파괴되지 않도록, 전역 목록에 붙들어 두고 끝나면 정리."""
+    w = FuncWorker(fn)
+    _LIVE_WORKERS.append(w)
+
+    def _safe(res, err, slot=slot):
+        try:
+            slot(res, err)
+        except RuntimeError:
+            pass   # 결과가 도착하기 전에 창이 닫힌 경우
+    w.done.connect(_safe)
+    w.finished.connect(lambda w=w: _LIVE_WORKERS.remove(w) if w in _LIVE_WORKERS else None)
+    w.start()
+    return w
+
+
+def region_profile(r: dict):
+    return (float(r.get("scale", 2.0) or 2.0), str(r.get("mode", "default") or "default"),
+            bool(r.get("invert", False)))
+
+
+def _pil_to_qpixmap(img, max_w=420, max_h=260):
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    qimg = QImage(rgb.tobytes("raw", "RGB"), w, h, 3 * w, QImage.Format_RGB888).copy()
+    pm = QPixmap.fromImage(qimg)
+    if pm.width() > max_w or pm.height() > max_h:
+        pm = pm.scaled(max_w, max_h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    return pm
+
+
+class RegionProfileDialog(QDialog):
+    """영역별 OCR 전처리 프로필(확대 배율/이진화/반전) 설정 + 자동 배율 찾기 + 전처리/인식 결과 미리보기."""
+    AUTO_SCALES = [1.5, 2.0, 2.5, 3.0, 4.0]
+
+    def __init__(self, owner):
+        super().__init__(owner)
+        self.owner = owner
+        self.setWindowTitle("영역별 OCR 전처리 / 미리보기")
+        self._workers = []
+        self._loading = False
+        lay = QVBoxLayout(self)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("영역:"))
+        self.region_combo = QComboBox()
+        for i, r in enumerate(owner.regions):
+            self.region_combo.addItem(f"{i + 1}번 ({r['width']}x{r['height']} @ {r['left']},{r['top']})")
+        self.region_combo.currentIndexChanged.connect(self._load_profile)
+        row.addWidget(self.region_combo, 1)
+        lay.addLayout(row)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("확대 배율:"))
+        self.scale_spin = QDoubleSpinBox()
+        self.scale_spin.setRange(1.0, 5.0)
+        self.scale_spin.setSingleStep(0.25)
+        self.scale_spin.setDecimals(2)
+        row.addWidget(self.scale_spin)
+        row.addWidget(QLabel("방식:"))
+        self.mode_combo = QComboBox()
+        for code, label in OCR_MODES:
+            if code == "adaptive" and not CV2_OK:
+                label += " (opencv 미설치)"
+            self.mode_combo.addItem(label, code)
+        row.addWidget(self.mode_combo, 1)
+        self.invert_check = QCheckBox("색 반전")
+        row.addWidget(self.invert_check)
+        lay.addLayout(row)
+
+        row = QHBoxLayout()
+        self.preview_btn = QPushButton("미리보기 갱신")
+        self.preview_btn.clicked.connect(self._do_preview)
+        self.auto_btn = QPushButton("자동 배율 찾기")
+        self.auto_btn.clicked.connect(self._do_auto_scale)
+        row.addWidget(self.preview_btn)
+        row.addWidget(self.auto_btn)
+        lay.addLayout(row)
+
+        self.image_label = QLabel("(미리보기 갱신을 누르면 해당 영역을 캡처해서 전처리 결과를 보여줍니다)")
+        self.image_label.setMinimumSize(420, 120)
+        self.image_label.setAlignment(Qt.AlignCenter)
+        self.image_label.setStyleSheet("background:#222;color:#aaa;border:1px solid #555;")
+        lay.addWidget(self.image_label)
+        self.text_edit = QPlainTextEdit()
+        self.text_edit.setReadOnly(True)
+        self.text_edit.setMinimumHeight(110)
+        self.text_edit.setPlaceholderText("OCR 인식 결과 텍스트")
+        lay.addWidget(self.text_edit)
+        self.status_label = QLabel("")
+        self.status_label.setWordWrap(True)
+        lay.addWidget(self.status_label)
+
+        row = QHBoxLayout()
+        apply_btn = QPushButton("이 영역에 적용(저장)")
+        apply_btn.clicked.connect(self._apply)
+        close_btn = QPushButton("닫기")
+        close_btn.clicked.connect(self.accept)
+        row.addStretch(1)
+        row.addWidget(apply_btn)
+        row.addWidget(close_btn)
+        lay.addLayout(row)
+        self.resize(520, 560)
+        self._load_profile()
+
+    def _idx(self):
+        return self.region_combo.currentIndex()
+
+    def _load_profile(self, *_):
+        i = self._idx()
+        if not (0 <= i < len(self.owner.regions)):
+            return
+        scale, mode, invert = region_profile(self.owner.regions[i])
+        self.scale_spin.setValue(scale)
+        j = self.mode_combo.findData(mode)
+        self.mode_combo.setCurrentIndex(j if j >= 0 else 0)
+        self.invert_check.setChecked(invert)
+
+    def _current_profile(self):
+        return (self.scale_spin.value(), self.mode_combo.currentData(), self.invert_check.isChecked())
+
+    def _geom(self):
+        r = self.owner.regions[self._idx()]
+        return {k: int(r[k]) for k in ("left", "top", "width", "height")}
+
+    def _grab(self):
+        """대화상자가 캡처 영역을 가리지 않도록 잠깐 숨기고 한 장 캡처."""
+        self.hide()
+        QApplication.processEvents()
+        time.sleep(0.2)
+        try:
+            with mss.mss() as sct:
+                shot = sct.grab(self._geom())
+                return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+        finally:
+            self.show()
+            self.raise_()
+
+    def _lang_string(self):
+        t = OcrCaptureThread(self._geom(), tesseract_cmd=self.owner.tesseract_cmd,
+                             ocr_langs=self.owner.ocr_langs)
+        return t._resolve_lang_string()
+
+    def _busy(self, busy: bool, msg: str = ""):
+        self.preview_btn.setEnabled(not busy)
+        self.auto_btn.setEnabled(not busy)
+        if msg:
+            self.status_label.setText(msg)
+
+    def _start_worker(self, fn, slot):
+        start_worker(fn, slot)
+
+    def _do_preview(self):
+        if not self.owner.regions or not OCR_LIBS_OK:
+            return
+        try:
+            img = self._grab()
+            lang = self._lang_string()
+        except Exception as e:
+            self.status_label.setText(f"캡처 실패: {e}")
+            return
+        scale, mode, invert = self._current_profile()
+        use_cv2 = self.owner.use_cv2_threshold
+
+        def work():
+            _, proc = preprocess_for_ocr(img, scale, mode, invert, use_cv2)
+            t0 = time.time()
+            data = pytesseract.image_to_data(proc, lang=lang, config='--psm 6',
+                                             output_type=pytesseract.Output.DICT)
+            lines = {}
+            for k, wd in enumerate(data["text"]):
+                if not wd.strip():
+                    continue
+                key = (data["block_num"][k], data["par_num"][k], data["line_num"][k])
+                try:
+                    cf = float(data["conf"][k])
+                except (TypeError, ValueError):
+                    cf = -1
+                lines.setdefault(key, []).append((wd, cf))
+            out, confs = [], []
+            for key in sorted(lines):
+                ws = lines[key]
+                cs = [c for _, c in ws if c >= 0]
+                avg = sum(cs) / len(cs) if cs else 0
+                confs += cs
+                out.append(f"[{avg:3.0f}] " + " ".join(w for w, _ in ws))
+            avg_all = sum(confs) / len(confs) if confs else 0
+            return proc, "\n".join(out), avg_all, time.time() - t0
+
+        self._busy(True, "OCR 실행 중...")
+        self._start_worker(work, self._on_preview)
+
+    def _on_preview(self, res, err):
+        self._busy(False)
+        if err or res is None:
+            self.status_label.setText(f"미리보기 실패: {err}")
+            return
+        proc, text, avg, secs = res
+        self.image_label.setPixmap(_pil_to_qpixmap(proc))
+        self.text_edit.setPlainText(text or "(인식된 글자 없음)")
+        self.status_label.setText(f"평균 신뢰도 {avg:.0f} / 소요 {secs:.2f}초   (줄 앞 [숫자]는 그 줄의 평균 신뢰도, 60 미만 줄은 실제로 버려짐)")
+
+    def _do_auto_scale(self):
+        if not self.owner.regions or not OCR_LIBS_OK:
+            return
+        try:
+            img = self._grab()
+            lang = self._lang_string()
+        except Exception as e:
+            self.status_label.setText(f"캡처 실패: {e}")
+            return
+        _, mode, invert = self._current_profile()
+        use_cv2 = self.owner.use_cv2_threshold
+        scales = self.AUTO_SCALES
+
+        def work():
+            results = []
+            for sc in scales:
+                _, proc = preprocess_for_ocr(img, sc, mode, invert, use_cv2)
+                data = pytesseract.image_to_data(proc, lang=lang, config='--psm 6',
+                                                 output_type=pytesseract.Output.DICT)
+                score, words = 0.0, 0
+                for wd, cf in zip(data["text"], data["conf"]):
+                    wd = wd.strip()
+                    try:
+                        cf = float(cf)
+                    except (TypeError, ValueError):
+                        continue
+                    if len(wd) >= 2 and cf >= 50:
+                        score += cf / 100.0   # 잘 읽은 단어가 많을수록 높은 점수
+                        words += 1
+                results.append((sc, score, words))
+            return results
+
+        self._busy(True, "배율 " + ", ".join(str(s) for s in scales) + " 시험 중... (몇 초 걸려요)")
+        self._start_worker(work, self._on_auto_scale)
+
+    def _on_auto_scale(self, res, err):
+        self._busy(False)
+        if err or not res:
+            self.status_label.setText(f"자동 배율 실패: {err}")
+            return
+        best = max(res, key=lambda t: (t[1], -t[0]))
+        if best[2] == 0:
+            self.status_label.setText("어떤 배율에서도 글자를 못 읽었어요. 채팅창에 글이 보이는 상태에서 다시 시도하세요.")
+            return
+        self.scale_spin.setValue(best[0])
+        detail = " / ".join(f"{s}x:{sc:.1f}({w}단어)" for s, sc, w in res)
+        self.status_label.setText(f"추천 배율 {best[0]}x 로 설정했어요 → [미리보기 갱신]으로 확인 후 [적용]. 점수: {detail}")
+
+    def _apply(self):
+        i = self._idx()
+        if not (0 <= i < len(self.owner.regions)):
+            return
+        scale, mode, invert = self._current_profile()
+        r = self.owner.regions[i]
+        r["scale"], r["mode"], r["invert"] = round(scale, 2), mode, invert
+        self.owner._save_regions()
+        if self.owner.watching:
+            self.owner._stop_watch()
+            self.owner._start_watch()
+        self.status_label.setText(f"{i + 1}번 영역 프로필 저장됨 (배율 {scale}x / {mode} / 반전 {'O' if invert else 'X'})")
+
+
+class VersionManagerDialog(QDialog):
+    """업데이트 확인 + 보관된 버전(로컬 versions/ 폴더, GitHub versions/ 폴더)으로 되돌리기."""
+
+    def __init__(self, owner):
+        super().__init__(owner)
+        self.owner = owner
+        self._workers = []
+        self._remote = []   # [(ver, name, url)]
+        self.setWindowTitle("버전 관리 / 되돌리기")
+        lay = QVBoxLayout(self)
+        self.cur_label = QLabel(f"현재 버전: v{APP_VERSION}")
+        lay.addWidget(self.cur_label)
+        lay.addWidget(QLabel("전환할 버전을 고르세요 (전환 직전의 현재 버전은 versions/ 폴더에 자동 백업됩니다):"))
+        self.list_widget = QListWidget()
+        lay.addWidget(self.list_widget, 1)
+        self.status_label = QLabel("")
+        self.status_label.setWordWrap(True)
+        lay.addWidget(self.status_label)
+        row = QHBoxLayout()
+        self.refresh_btn = QPushButton("GitHub 목록 새로고침")
+        self.refresh_btn.clicked.connect(self._refresh_remote)
+        self.switch_btn = QPushButton("선택한 버전으로 전환")
+        self.switch_btn.clicked.connect(self._switch)
+        close_btn = QPushButton("닫기")
+        close_btn.clicked.connect(self.accept)
+        row.addWidget(self.refresh_btn)
+        row.addStretch(1)
+        row.addWidget(self.switch_btn)
+        row.addWidget(close_btn)
+        lay.addLayout(row)
+        self.resize(480, 420)
+        self._populate()
+        self._refresh_remote()
+
+    def _populate(self):
+        self.list_widget.clear()
+        it = QListWidgetItem("★ GitHub 최신 (main)")
+        it.setData(Qt.UserRole, ("remote", "최신", GITHUB_RAW_URL))
+        self.list_widget.addItem(it)
+        for ver, name, url in self._remote:
+            it = QListWidgetItem(f"[GitHub] v{ver}")
+            it.setData(Qt.UserRole, ("remote", ver, url))
+            self.list_widget.addItem(it)
+        for ver, path, mtime in list_local_versions():
+            tag = os.path.basename(path)[len("wow_chat_translator_ocr_v" + ver):-4].lstrip("_")
+            label = f"[로컬] v{ver}" + (f" ({tag})" if tag else "") + "  " + time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime))
+            it = QListWidgetItem(label)
+            it.setData(Qt.UserRole, ("local", ver, path))
+            self.list_widget.addItem(it)
+
+    def _start_worker(self, fn, slot):
+        start_worker(fn, slot)
+
+    def _refresh_remote(self):
+        self.status_label.setText("GitHub 버전 목록 확인 중...")
+
+        def work():
+            r = requests.get(GITHUB_VERSIONS_API, timeout=15,
+                             headers={"User-Agent": "wow-chat-translator-updater"})
+            if r.status_code == 404:
+                return []   # versions/ 폴더가 아직 저장소에 없음
+            r.raise_for_status()
+            out = []
+            for f in r.json():
+                m = VERSION_FILE_RE.match(f.get("name", ""))
+                if m and f.get("download_url"):
+                    out.append((m.group(1), f["name"], f["download_url"]))
+            out.sort(key=lambda t: parse_version(t[0]), reverse=True)
+            return out
+
+        self._start_worker(work, self._on_remote)
+
+    def _on_remote(self, res, err):
+        if err:
+            self.status_label.setText(f"GitHub 목록을 못 가져왔어요 (로컬 목록만 표시): {err[:80]}")
+            return
+        self._remote = res or []
+        self._populate()
+        self.status_label.setText(f"GitHub 보관 버전 {len(self._remote)}개 + 최신(main). 로컬 보관 버전은 아래에 표시됩니다.")
+
+    def _switch(self):
+        it = self.list_widget.currentItem()
+        if not it:
+            return
+        kind, ver, ref = it.data(Qt.UserRole)
+        ans = QMessageBox.question(
+            self, "버전 전환",
+            f"v{APP_VERSION} → {'GitHub 최신' if ver == '최신' else 'v' + ver} 로 전환합니다.\n"
+            f"현재 버전은 versions/ 폴더에 자동 백업됩니다. 계속할까요?")
+        if ans != QMessageBox.Yes:
+            return
+        self.switch_btn.setEnabled(False)
+        self.status_label.setText("파일을 가져오는 중...")
+
+        def work():
+            if kind == "local":
+                with open(ref, "r", encoding="utf-8") as f:
+                    return f.read()
+            return fetch_text(ref)
+
+        def done(src, err):
+            self.switch_btn.setEnabled(True)
+            if err or src is None:
+                self.status_label.setText(f"가져오기 실패: {err}")
+                return
+            try:
+                known = "" if ver == "최신" else ver
+                new_ver = install_source_over_self(src, backup_tag="before-switch",
+                                                   require_version=(ver == "최신"), known_version=known)
+            except Exception as e:
+                self.status_label.setText(f"전환 실패(현재 파일은 그대로): {e}")
+                return
+            self.owner._ask_restart(f"v{new_ver} 로 전환했습니다.")
+            self._populate()
+
+        self._start_worker(work, done)
+
+
 class OutlinedTextDelegate(QStyledItemDelegate):
     """리스트 항목 텍스트를 항상 QTextDocument로 그리는 델리게이트.
     - 줄 간격(line_spacing_percent)을 CSS line-height로 제어 (항상 이 경로를
@@ -2388,7 +3307,7 @@ class ChatOverlayWidget(QWidget):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("WoW 채팅 번역 (OCR)")
+        self.setWindowTitle(f"WoW 채팅 번역 (OCR) v{APP_VERSION}")
         self.setWindowFlags(
             Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
         )
@@ -2529,6 +3448,23 @@ class ChatOverlayWidget(QWidget):
         # 백그라운드 전송: 와우가 포커스가 아니어도(다른 모니터에서 작업 중이어도) 와우 창에만 키 전송
         self.autoclick_background = self.settings.value("autoclick_background", False, bool)
 
+        # ---- v3.1 신규 설정 ----
+        self.translate_tone = self.settings.value("translate_tone", "game", str)
+        self.neighbor_ctx_n = int(self.settings.value("neighbor_ctx_n", 3))
+        self.cache_enabled = self.settings.value("cache_enabled", True, bool)
+        self.spam_merge_enabled = self.settings.value("spam_merge_enabled", True, bool)
+        self.nick_correct_enabled = self.settings.value("nick_correct_enabled", True, bool)
+        self.auto_update_check = self.settings.value("auto_update_check", True, bool)
+        self.show_original_first = self.settings.value("show_original_first", True, bool)
+        self.quick_draft_enabled = self.settings.value("quick_draft_enabled", True, bool)
+        self._msg_t0 = {}
+        self.nick_corrector = NicknameCorrector()
+        self.nick_corrector.seed(list(self.sender_class_map.keys()))
+        self._spam_map = {}        # (닉네임, 정규화 문장) -> {"item","count","ts","text"}
+        self._spam_msg_key = {}    # msg_id -> 위 key
+        self._skip_geometry_save = False
+        self._update_workers = []
+
         self._build_ui()
         self._restore_geometry()
         self._refresh_region_borders()
@@ -2573,7 +3509,15 @@ class ChatOverlayWidget(QWidget):
             if None in (x, y, w, h):
                 continue
             try:
-                regions.append({"left": int(x), "top": int(y), "width": int(w), "height": int(h)})
+                reg = {"left": int(x), "top": int(y), "width": int(w), "height": int(h)}
+                try:
+                    reg["scale"] = float(self.settings.value(f"region_{i}_scale", 2.0))
+                except (TypeError, ValueError):
+                    reg["scale"] = 2.0
+                reg["mode"] = str(self.settings.value(f"region_{i}_mode", "default"))
+                inv = self.settings.value(f"region_{i}_invert", False)
+                reg["invert"] = str(inv).lower() in ("true", "1")
+                regions.append(reg)
             except (TypeError, ValueError):
                 continue
         return regions
@@ -2585,6 +3529,9 @@ class ChatOverlayWidget(QWidget):
             self.settings.setValue(f"region_{i}_y", r["top"])
             self.settings.setValue(f"region_{i}_w", r["width"])
             self.settings.setValue(f"region_{i}_h", r["height"])
+            self.settings.setValue(f"region_{i}_scale", r.get("scale", 2.0))
+            self.settings.setValue(f"region_{i}_mode", r.get("mode", "default"))
+            self.settings.setValue(f"region_{i}_invert", bool(r.get("invert", False)))
         self.settings.sync()
 
     def _add_region(self, rect: QRect):
@@ -3107,6 +4054,11 @@ class ChatOverlayWidget(QWidget):
             cv2_action.triggered.connect(self._toggle_cv2_threshold)
             region_menu.addAction(cv2_action)
 
+        profile_action = QAction("영역별 OCR 전처리 / 미리보기 / 자동 배율...", self)
+        profile_action.setEnabled(bool(self.regions) and OCR_LIBS_OK)
+        profile_action.triggered.connect(self._open_region_profile)
+        region_menu.addAction(profile_action)
+
         # --- 번역 설정 ---
         translate_menu = menu.addMenu("번역 설정")
 
@@ -3162,6 +4114,57 @@ class ChatOverlayWidget(QWidget):
         min_words_action.setChecked(self.min_words_filter_enabled)
         min_words_action.triggered.connect(self._toggle_min_words_filter)
         translate_menu.addAction(min_words_action)
+
+        translate_menu.addSeparator()
+
+        tone_menu = translate_menu.addMenu("번역 톤")
+        tone_group = QActionGroup(self)
+        for key, label in (("game", "게임체 (반말/은어, 기본)"), ("neutral", "중립 (해요체)")):
+            a = QAction(label, self)
+            a.setCheckable(True)
+            a.setChecked(self.translate_tone == key)
+            a.triggered.connect(lambda _=False, k=key: self._set_tone(k))
+            tone_group.addAction(a)
+            tone_menu.addAction(a)
+
+        glossary_action = QAction("용어집 편집... (약어=뜻)", self)
+        glossary_action.triggered.connect(self._edit_glossary)
+        translate_menu.addAction(glossary_action)
+
+        nctx_action = QAction(f"주변 대화 문맥 개수... (현재 {self.neighbor_ctx_n}줄)", self)
+        nctx_action.triggered.connect(self._choose_neighbor_ctx)
+        translate_menu.addAction(nctx_action)
+
+        first_action = QAction("외국어 원문을 먼저 바로 표시 (번역 오면 교체)", self)
+        first_action.setCheckable(True)
+        first_action.setChecked(self.show_original_first)
+        first_action.triggered.connect(self._toggle_show_original_first)
+        translate_menu.addAction(first_action)
+
+        draft_action = QAction("번역이 느리면 구글 임시번역 먼저 표시 (⚡)", self)
+        draft_action.setCheckable(True)
+        draft_action.setChecked(self.quick_draft_enabled)
+        draft_action.triggered.connect(self._toggle_quick_draft)
+        translate_menu.addAction(draft_action)
+
+        hits, size = self.translate_manager.cache_stats() if self.translate_manager else (0, 0)
+        cache_action = QAction(f"번역 캐시 사용 (이번 실행 재사용 {hits}회 / 보관 {size}건)", self)
+        cache_action.setCheckable(True)
+        cache_action.setChecked(self.cache_enabled)
+        cache_action.triggered.connect(self._toggle_cache)
+        translate_menu.addAction(cache_action)
+
+        spam_action = QAction("같은 사람의 같은 말 도배는 ×N 으로 합치기", self)
+        spam_action.setCheckable(True)
+        spam_action.setChecked(self.spam_merge_enabled)
+        spam_action.triggered.connect(self._toggle_spam_merge)
+        translate_menu.addAction(spam_action)
+
+        nick_action = QAction(f"닉네임 OCR 오탈자 자동 보정 (지금까지 {self.nick_corrector.corrected}회)", self)
+        nick_action.setCheckable(True)
+        nick_action.setChecked(self.nick_correct_enabled)
+        nick_action.triggered.connect(self._toggle_nick_correct)
+        translate_menu.addAction(nick_action)
 
         # --- 자동 클릭 ---
         autoclick_root_menu = menu.addMenu("자동 클릭")
@@ -3362,11 +4365,189 @@ class ChatOverlayWidget(QWidget):
         display_menu.addAction(auto_color_reset)
 
         menu.addSeparator()
+        app_menu = menu.addMenu(f"프로그램 (v{APP_VERSION})")
+        upd_action = QAction("업데이트 확인 (GitHub)", self)
+        upd_action.triggered.connect(lambda: self._check_update(silent=False))
+        app_menu.addAction(upd_action)
+        ver_action = QAction("버전 관리 / 이전 버전으로 되돌리기...", self)
+        ver_action.triggered.connect(self._open_version_manager)
+        app_menu.addAction(ver_action)
+        autoupd_action = QAction("시작할 때 업데이트 자동 확인", self)
+        autoupd_action.setCheckable(True)
+        autoupd_action.setChecked(self.auto_update_check)
+        autoupd_action.triggered.connect(self._toggle_auto_update)
+        app_menu.addAction(autoupd_action)
+        app_menu.addSeparator()
+        exp_action = QAction("설정 백업 내보내기 (JSON)...", self)
+        exp_action.triggered.connect(self._export_settings)
+        app_menu.addAction(exp_action)
+        imp_action = QAction("설정 백업 가져오기 (JSON)...", self)
+        imp_action.triggered.connect(self._import_settings)
+        app_menu.addAction(imp_action)
+
+        menu.addSeparator()
         quit_action = QAction("종료", self)
         quit_action.triggered.connect(self.close)
         menu.addAction(quit_action)
 
         menu.exec(event.globalPos())
+
+    # ---------------- v3.1 신규 기능 핸들러 ----------------
+    def _open_region_profile(self):
+        if not self.regions:
+            return
+        RegionProfileDialog(self).exec()
+
+    def _set_tone(self, key: str):
+        self.translate_tone = key
+        self.settings.setValue("translate_tone", key)
+        if self.translate_manager:
+            self.translate_manager.set_tone(key)
+        self.hint_label.setText("번역 톤: " + ("중립(해요체)" if key == "neutral" else "게임체"))
+
+    def _edit_glossary(self):
+        text, ok = QInputDialog.getMultiLineText(
+            self, "용어집",
+            "한 줄에 하나씩  원문 = 한국어 뜻   (# 로 시작하면 주석)\n"
+            "예)  LFM ICC25 = ICC25 파티 구함\n문장이 통째로 일치하면 API 없이 바로 번역됩니다.",
+            load_glossary_text())
+        if not ok:
+            return
+        try:
+            save_glossary_text(text)
+        except Exception as e:
+            self.hint_label.setText(f"용어집 저장 실패: {e}"[:60])
+            return
+        if self.translate_manager:
+            self.translate_manager.set_glossary(text)
+        self.hint_label.setText(f"용어집 {len(parse_glossary(text))}개 적용됨")
+
+    def _choose_neighbor_ctx(self):
+        n, ok = QInputDialog.getInt(self, "주변 대화 문맥", "번역할 때 같이 보낼 직전 대화 줄 수 (0=끔, 최대 5):",
+                                    self.neighbor_ctx_n, 0, 5)
+        if not ok:
+            return
+        self.neighbor_ctx_n = n
+        self.settings.setValue("neighbor_ctx_n", n)
+        if self.translate_manager:
+            self.translate_manager.neighbor_ctx_n = n
+            self.translate_manager.clear_cache()
+
+    def _toggle_cache(self):
+        self.cache_enabled = not self.cache_enabled
+        self.settings.setValue("cache_enabled", self.cache_enabled)
+        if self.translate_manager:
+            self.translate_manager.use_cache = self.cache_enabled
+
+    def _toggle_show_original_first(self):
+        self.show_original_first = not self.show_original_first
+        self.settings.setValue("show_original_first", self.show_original_first)
+
+    def _toggle_quick_draft(self):
+        self.quick_draft_enabled = not self.quick_draft_enabled
+        self.settings.setValue("quick_draft_enabled", self.quick_draft_enabled)
+        if self.translate_manager:
+            self.translate_manager.quick_draft_delay = 0.9 if self.quick_draft_enabled else 0.0
+
+    def _toggle_spam_merge(self):
+        self.spam_merge_enabled = not self.spam_merge_enabled
+        self.settings.setValue("spam_merge_enabled", self.spam_merge_enabled)
+
+    def _toggle_nick_correct(self):
+        self.nick_correct_enabled = not self.nick_correct_enabled
+        self.settings.setValue("nick_correct_enabled", self.nick_correct_enabled)
+
+    def _toggle_auto_update(self):
+        self.auto_update_check = not self.auto_update_check
+        self.settings.setValue("auto_update_check", self.auto_update_check)
+
+    # ---- 업데이트 / 버전 / 백업 ----
+    def _auto_check_update(self):
+        if self.auto_update_check:
+            self._check_update(silent=True)
+
+    def _check_update(self, silent: bool = False):
+        if not silent:
+            self.hint_label.setText("업데이트 확인 중...")
+
+        def work():
+            src = fetch_text(GITHUB_RAW_URL)
+            ok, info = validate_python_source(src)
+            if not ok:
+                raise RuntimeError(info)
+            return info, src
+
+        start_worker(work, lambda res, err: self._on_update_checked(res, err, silent))
+
+    def _on_update_checked(self, res, err, silent):
+        if err or not res:
+            if not silent:
+                self.hint_label.setText(f"업데이트 확인 실패: {err}"[:70])
+            return
+        latest, src = res
+        if parse_version(latest) <= parse_version(APP_VERSION):
+            if not silent:
+                self.hint_label.setText(f"최신 버전입니다 (v{APP_VERSION})")
+            return
+        ans = QMessageBox.question(
+            self, "새 버전",
+            f"새 버전 v{latest} 이(가) GitHub에 있습니다. (현재 v{APP_VERSION})\n"
+            f"지금 업데이트할까요?\n\n현재 버전은 versions/ 폴더에 자동 백업되어 언제든 되돌릴 수 있습니다.")
+        if ans != QMessageBox.Yes:
+            self.hint_label.setText(f"새 버전 v{latest} 있음 (우클릭 → 프로그램 → 업데이트 확인)")
+            return
+        try:
+            new_ver = install_source_over_self(src, backup_tag="before-update")
+        except Exception as e:
+            QMessageBox.warning(self, "업데이트 실패", f"현재 파일은 그대로입니다.\n{e}")
+            return
+        self._ask_restart(f"v{new_ver} 로 업데이트했습니다.")
+
+    def _ask_restart(self, msg: str):
+        ans = QMessageBox.question(self, "다시 시작", msg + "\n지금 프로그램을 다시 시작할까요?")
+        if ans == QMessageBox.Yes:
+            self._skip_geometry_save = False
+            if restart_self():
+                self.close()
+                QApplication.quit()
+            else:
+                QMessageBox.warning(self, "재시작 실패", "직접 프로그램을 다시 실행해 주세요.")
+        else:
+            self.hint_label.setText(msg + " 다음 실행부터 적용됩니다.")
+
+    def _open_version_manager(self):
+        VersionManagerDialog(self).exec()
+
+    def _export_settings(self):
+        default = os.path.join(SCRIPT_DIR, f"wow_translator_settings_{time.strftime('%Y%m%d')}.json")
+        path, _ = QFileDialog.getSaveFileName(self, "설정 백업 저장", default, "JSON (*.json)")
+        if not path:
+            return
+        inc = QMessageBox.question(
+            self, "API 키 포함?",
+            "Gemini API 키도 백업 파일에 포함할까요?\n(포함하면 파일을 남에게 주면 안 됩니다)") == QMessageBox.Yes
+        try:
+            n = export_settings_json(self.settings, path, include_secrets=inc)
+            self.hint_label.setText(f"설정 {n}개 + 용어집 백업 완료")
+        except Exception as e:
+            self.hint_label.setText(f"백업 실패: {e}"[:70])
+
+    def _import_settings(self):
+        path, _ = QFileDialog.getOpenFileName(self, "설정 백업 불러오기", SCRIPT_DIR, "JSON (*.json)")
+        if not path:
+            return
+        if QMessageBox.question(self, "설정 가져오기",
+                                "현재 설정을 백업 파일 내용으로 덮어씁니다. 계속할까요?\n"
+                                "(적용하려면 프로그램이 다시 시작됩니다)") != QMessageBox.Yes:
+            return
+        try:
+            self._skip_geometry_save = True    # 닫을 때 현재 위치가 방금 가져온 값을 덮어쓰지 않게
+            n = import_settings_json(self.settings, path)
+        except Exception as e:
+            self._skip_geometry_save = False
+            self.hint_label.setText(f"가져오기 실패: {e}"[:70])
+            return
+        self._ask_restart(f"설정 {n}개를 가져왔습니다.")
 
     def _choose_region(self):
         was_watching = self.watching
@@ -3446,8 +4627,14 @@ class ChatOverlayWidget(QWidget):
             gemini_api_key=self.gemini_api_key,
             gemini_tier=self.gemini_tier,
             gemini_model=self.gemini_model,
+            tone=self.translate_tone,
+            glossary_text=load_glossary_text(),
+            neighbor_ctx=self.neighbor_ctx_n,
+            use_cache=self.cache_enabled,
+            quick_draft_delay=0.9 if self.quick_draft_enabled else 0.0,
         )
         self.translate_manager.result_ready.connect(self._on_translated)
+        self.translate_manager.draft_ready.connect(self._on_draft)
         self.translate_manager.reverse_ready.connect(self._on_reverse_translated)
         # 번역 엔진 오류는 게임 플레이 중 화면을 가리지 않도록 하단 힌트에 짧게만 표시
         self.translate_manager.engine_error.connect(self._on_engine_error)
@@ -3458,6 +4645,8 @@ class ChatOverlayWidget(QWidget):
                 region, interval=0.3, tesseract_cmd=self.tesseract_cmd, ocr_langs=self.ocr_langs,
                 use_cv2_threshold=self.use_cv2_threshold,
                 min_msg_conf=self.ocr_min_msg_conf,
+                profile={"scale": region.get("scale", 2.0), "mode": region.get("mode", "default"),
+                         "invert": region.get("invert", False)},
             )
             thread.text_captured.connect(self._on_ocr_text)
             thread.sender_colors_captured.connect(self._on_sender_colors_captured)
@@ -3968,6 +5157,8 @@ class ChatOverlayWidget(QWidget):
                     self._show_unparsed_line(f"[인사/한 단어/잡음 제외] {key}")
                 pending = None
                 return
+            if self.nick_correct_enabled and not is_npc:
+                sender = self.nick_corrector.correct(sender)
             self._handle_new_message(channel, sender, msg)
             pending = None
 
@@ -4053,7 +5244,25 @@ class ChatOverlayWidget(QWidget):
         end = start + len(sender)
         return (start, end, color)
 
+    SPAM_WINDOW = 90.0   # 초: 이 안에 같은 사람이 같은 말을 또 하면 한 줄로 합침
+
+    def _spam_apply_count(self, ent):
+        if ent.get("text") is None:
+            return
+        first, sep, rest = ent["text"].partition("\n")
+        ent["item"].setText(f"{first}  ×{ent['count']}" + (sep + rest if sep else ""))
+
     def _handle_new_message(self, channel, sender, msg):
+        spam_key = None
+        if self.spam_merge_enabled:
+            spam_key = ((sender or "").strip().lower(), norm_for_cache(msg))
+            ent = self._spam_map.get(spam_key)
+            now = time.monotonic()
+            if ent and now - ent["ts"] <= self.SPAM_WINDOW and self.list_widget.row(ent["item"]) >= 0:
+                ent["count"] += 1
+                ent["ts"] = now
+                self._spam_apply_count(ent)
+                return
         msg_id = next(self._msg_counter)
         item = QListWidgetItem(f"[{channel}] {sender}: {msg}")
         item.setForeground(QColor(channel_color(channel)))
@@ -4061,9 +5270,25 @@ class ChatOverlayWidget(QWidget):
         # 번역이 끝나서 "의미 있는 회화"로 확인될 때까지 숨겨둔다 (순서는 그대로 유지).
         # 예전엔 원문부터 보여주고 나중에 번역으로 바꿔서, 잡음이나 번역 실패한 원문이
         # 그대로 화면에 남았음.
-        item.setHidden(True)
-        self.list_widget.addItem(item)
+        # v3.2: 기본은 원문을 바로 보여주고(회색, ⏳) 번역이 오면 교체. 회화가 아닌 걸로 판정되면 그때 지움.
+        self._msg_t0[msg_id] = time.monotonic()
+        if self.show_original_first and self.translate_manager:
+            item.setText(f"[{channel}] {sender}: {msg}  ⏳")
+            item.setForeground(QColor("#9a9a9a"))
+            item.setHidden(False)
+            self.list_widget.addItem(item)
+            self.list_widget.scrollToBottom()
+        else:
+            self.list_widget.addItem(item)
+            item.setHidden(True)   # 목록에 넣은 뒤에 숨겨야 실제로 적용됨 (넣기 전 호출은 무시됨)
         self._pending_items[msg_id] = item
+        if spam_key is not None:
+            self._spam_map[spam_key] = {"item": item, "count": 1, "ts": time.monotonic(), "text": None}
+            self._spam_msg_key[msg_id] = spam_key
+            if len(self._spam_map) > 300:
+                cutoff = time.monotonic() - self.SPAM_WINDOW
+                for k in [k for k, e in self._spam_map.items() if e["ts"] < cutoff]:
+                    self._spam_map.pop(k, None)
         self._trim_list()
 
         if self.translate_manager:
@@ -4071,9 +5296,24 @@ class ChatOverlayWidget(QWidget):
         else:
             item.setHidden(False)  # 번역 엔진이 없으면(감시 전) 원문이라도 보이게
 
+    def _on_draft(self, msg_id, channel, sender, original, translated, lang_name, lang_code):
+        """Gemini가 늦을 때 먼저 보여주는 임시(구글) 번역. 최종 번역이 오면 _on_translated가 덮어씀."""
+        item = self._pending_items.get(msg_id)
+        if item is None or self.list_widget.row(item) < 0:
+            return
+        item.setText(f"[{channel}] {sender}: {translated}  ⚡\n   (원문: {original})")
+        item.setForeground(QColor(channel_color(channel)))
+        item.setData(SENDER_HILITE_ROLE, self._sender_hilite_data(channel, sender))
+        item.setHidden(False)
+        self.list_widget.scrollToBottom()
+
     def _on_translated(self, msg_id, channel, sender, original, translated, lang_name, lang_code):
         item = self._pending_items.pop(msg_id, None)
+        t0 = self._msg_t0.pop(msg_id, None)
+        spam_key = self._spam_msg_key.pop(msg_id, None)
         if translated in (TRANSLATE_IGNORE, TRANSLATE_FAILED):
+            if spam_key is not None:
+                self._spam_map.pop(spam_key, None)
             # 회화가 아니거나 번역 실패: 표시하지 않고 숨겨둔 항목을 지움
             if item is not None:
                 row = self.list_widget.row(item)
@@ -4083,12 +5323,20 @@ class ChatOverlayWidget(QWidget):
         text = f"[{channel}] {sender}: {translated}"
         if translated != original:
             text += f"\n   (원문: {original})"
+        if self.debug_show_unparsed and t0 is not None:
+            ocr_ms = max((getattr(t, "last_ocr_ms", 0) for t in self.ocr_threads), default=0)
+            text += f"\n   ⏱ 표시→번역완료 {time.monotonic() - t0:.1f}s / OCR 1회 {ocr_ms}ms"
         if item is not None:
             item.setText(text)
             item.setForeground(QColor(channel_color(channel)))
             item.setData(SENDER_HILITE_ROLE, self._sender_hilite_data(channel, sender))
             item.setHidden(False)
             self.list_widget.scrollToBottom()
+            ent = self._spam_map.get(spam_key) if spam_key is not None else None
+            if ent is not None and ent["item"] is item:
+                ent["text"] = text
+                if ent["count"] > 1:
+                    self._spam_apply_count(ent)
         if lang_code:
             self.last_foreign_lang_code = lang_code
             self.last_foreign_lang_name = lang_name
@@ -4183,6 +5431,8 @@ class ChatOverlayWidget(QWidget):
             self.move(80, 80)
 
     def _save_geometry(self):
+        if self._skip_geometry_save:
+            return
         self.settings.setValue("pos", self.pos())
         self.settings.setValue("size", self.size())
         self.settings.sync()
@@ -4229,6 +5479,8 @@ class ChatOverlayWidget(QWidget):
             self.auto_clicker2_hotkey_thread.stop()
             self.auto_clicker2_hotkey_thread.wait(1000)
             self.auto_clicker2_hotkey_thread = None
+        for _w in list(_LIVE_WORKERS):   # 업데이트 확인/미리보기 등 진행 중 작업이 있으면 잠깐 기다림
+            _w.wait(1500)
         event.accept()
 
 
@@ -4236,6 +5488,7 @@ def main():
     app = QApplication(sys.argv)
     widget = ChatOverlayWidget()
     widget.show()
+    QTimer.singleShot(4000, widget._auto_check_update)   # 시작 4초 뒤 백그라운드로 새 버전 확인
 
     if widget.regions and OCR_LIBS_OK:
         widget._start_watch()
