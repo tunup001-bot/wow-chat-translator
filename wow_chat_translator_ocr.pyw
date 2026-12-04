@@ -54,11 +54,14 @@ import ctypes
 import itertools
 import difflib
 import threading
+import shutil
+import subprocess
 import html
 import unicodedata
 import requests
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor, Future, TimeoutError as FuturesTimeoutError
+from concurrent.futures import ThreadPoolExecutor, Future
+from functools import lru_cache
 import queue
 
 try:
@@ -70,9 +73,9 @@ except Exception:
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QListWidget, QListWidgetItem, QFileDialog, QMenu, QSizeGrip, QInputDialog,
-    QPushButton, QLineEdit, QStyledItemDelegate, QColorDialog, QFontDialog, QComboBox
+    QPushButton, QLineEdit, QStyledItemDelegate, QColorDialog, QFontDialog, QComboBox, QMessageBox
 )
-from PySide6.QtCore import Qt, QThread, QObject, Signal, QSettings, QPoint, QSize, QRect
+from PySide6.QtCore import Qt, QThread, QObject, Signal, QSettings, QPoint, QSize, QRect, QTimer
 from PySide6.QtGui import (
     QColor, QAction, QActionGroup, QPainter, QPen, QTextDocument,
     QAbstractTextDocumentLayout, QFont, QFontDatabase,
@@ -122,8 +125,6 @@ except Exception as _e:
 SCANCODE_INPUT_OK = False
 if sys.platform == "win32":
     try:
-        import ctypes
-
         _PUL = ctypes.POINTER(ctypes.c_ulong)
 
         class _KeyBdInput(ctypes.Structure):
@@ -220,8 +221,20 @@ if sys.platform == "win32":
 else:
     FOCUS_CHECK_OK = False
 
-APP_ORG = "WoWChatTranslator"
-APP_NAME = "OverlayOCR"
+# --- 게임 쪽 프레임/입력 끊김 줄이기 ---
+# 1) Tesseract(OpenMP)가 모든 코어를 한꺼번에 잡아먹지 않게 프로세스당 1스레드로 제한
+# 2) 이 프로그램(과 자식 프로세스인 tesseract)을 '보통 이하' 우선순위로 내려서
+#    CPU가 모자랄 때 게임이 항상 우선권을 갖게 함
+os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+if sys.platform == "win32":
+    try:
+        from ctypes import wintypes as _wt
+        _k32 = ctypes.windll.kernel32
+        _k32.GetCurrentProcess.restype = _wt.HANDLE
+        _k32.SetPriorityClass.argtypes = [_wt.HANDLE, _wt.DWORD]
+        _k32.SetPriorityClass(_k32.GetCurrentProcess(), 0x00004000)  # BELOW_NORMAL_PRIORITY_CLASS
+    except Exception:
+        pass
 
 # 오버레이 색상 테마 (막대바 배경 / 목록 배경 / 기본 글자색 / 강조색)
 OVERLAY_THEMES = {
@@ -364,6 +377,150 @@ def get_settings() -> QSettings:
 
 
 # ------------------------------------------------------------------
+# 버전 관리 / 자동 업데이트 / 롤백
+#  - 새 버전을 올릴 때: 이 파일의 APP_VERSION 만 올려서 GitHub main 에 푸시.
+#  - 실행 후 8초 뒤 백그라운드에서 GitHub 파일을 1회 확인(ETag → 바뀐 게 없으면 304, 본문 0바이트).
+#    새 버전이면 받아서 검증만 해두고, "다음 실행 때" 교체 (게임 중에 갑자기 바뀌지 않음).
+#  - 교체 직전의 현재 버전은 versions/ 폴더에 자동 보관 → 우클릭 메뉴에서 되돌리기.
+# ------------------------------------------------------------------
+APP_VERSION = "1.1.0"
+UPDATE_RAW_URL = ("https://raw.githubusercontent.com/tunup001-bot/wow-chat-translator/"
+                  "main/wow_chat_translator_ocr.pyw")
+SELF_PATH = os.path.abspath(__file__)
+VERSIONS_DIR = os.path.join(os.path.dirname(SELF_PATH), "versions")
+PENDING_UPDATE_PATH = os.path.join(SETTINGS_DIR, "update_pending.pyw")
+VERSION_FILE_PREFIX = "wow_chat_translator_ocr_v"
+_VERSION_RE = re.compile(r'^APP_VERSION\s*=\s*["\']([0-9][0-9A-Za-z.\-]*)["\']', re.M)
+
+
+def version_key(ver: str):
+    parts = [int(p) if p.isdigit() else 0 for p in re.split(r'[.\-]', ver or "")]
+    return tuple((parts + [0, 0, 0, 0])[:4])
+
+
+def validate_update_source(text: str):
+    """받은 소스가 정상으로 보이면 그 버전 문자열, 아니면 None.
+    (크기/핵심 클래스/버전 표기/문법 검사 - 깨진 파일로 덮어쓰는 사고 방지)"""
+    try:
+        if len(text) < 50000 or "class ChatOverlayWidget" not in text:
+            return None
+        m = _VERSION_RE.search(text)
+        if not m:
+            return None
+        compile(text, "update", "exec")
+        return m.group(1)
+    except Exception:
+        return None
+
+
+def _version_file_path(ver: str) -> str:
+    return os.path.join(VERSIONS_DIR, f"{VERSION_FILE_PREFIX}{ver}.pyw")
+
+
+def archive_current_version():
+    """지금 실행 중인 파일을 versions/ 에 보관 (이미 있으면 그대로 둠)."""
+    os.makedirs(VERSIONS_DIR, exist_ok=True)
+    dest = _version_file_path(APP_VERSION)
+    if not os.path.exists(dest):
+        shutil.copy2(SELF_PATH, dest)
+
+
+def list_local_versions():
+    """[(버전, 경로)] 최신순. 현재 실행 중인 버전은 제외."""
+    out = []
+    try:
+        for name in os.listdir(VERSIONS_DIR):
+            if name.startswith(VERSION_FILE_PREFIX) and name.endswith(".pyw"):
+                ver = name[len(VERSION_FILE_PREFIX):-4]
+                if ver and ver != APP_VERSION:
+                    out.append((ver, os.path.join(VERSIONS_DIR, name)))
+    except OSError:
+        pass
+    out.sort(key=lambda t: version_key(t[0]), reverse=True)
+    return out
+
+
+def install_file_over_self(src_path: str):
+    tmp = SELF_PATH + ".new"
+    shutil.copyfile(src_path, tmp)
+    os.replace(tmp, SELF_PATH)  # 같은 폴더 내 원자적 교체
+
+
+def read_pending_version():
+    try:
+        with open(PENDING_UPDATE_PATH, "r", encoding="utf-8") as f:
+            ver = validate_update_source(f.read())
+        if ver and version_key(ver) > version_key(APP_VERSION):
+            return ver
+    except Exception:
+        pass
+    return None
+
+
+def apply_pending_update(force: bool = False) -> bool:
+    """받아둔 업데이트가 있으면 현재 버전을 보관한 뒤 교체. 교체했으면 True."""
+    if not os.path.isfile(PENDING_UPDATE_PATH):
+        return False
+    if not force and not get_settings().value("auto_update_enabled", True, bool):
+        return False  # 자동 업데이트를 꺼둔 경우 '지금 적용'을 누를 때만
+    applied = False
+    try:
+        if read_pending_version():
+            archive_current_version()
+            install_file_over_self(PENDING_UPDATE_PATH)
+            applied = True
+    except Exception:
+        applied = False
+    try:
+        os.remove(PENDING_UPDATE_PATH)
+    except OSError:
+        pass
+    return applied
+
+
+def restart_app():
+    subprocess.Popen([sys.executable, SELF_PATH], cwd=os.path.dirname(SELF_PATH))
+
+
+class UpdateCheckThread(QThread):
+    """GitHub 의 최신 파일을 1회 확인하는 일회성 스레드 (폴링 없음).
+    result(status, info): status = 'new'(info=새 버전) / 'latest' / 'error'(info=사유)"""
+    result = Signal(str, str)
+
+    def __init__(self, etag: str = "", force: bool = False):
+        super().__init__()
+        self.etag = etag
+        self.force = force
+        self.etag_out = ""
+
+    def run(self):
+        try:
+            headers = {"User-Agent": "wow-chat-translator-updater"}
+            if self.etag and not self.force:
+                headers["If-None-Match"] = self.etag
+            resp = requests.get(UPDATE_RAW_URL, headers=headers, timeout=10)
+            if resp.status_code == 304:
+                self.result.emit("latest", APP_VERSION)
+                return
+            resp.raise_for_status()
+            text = resp.content.decode("utf-8-sig")
+            ver = validate_update_source(text)
+            if not ver:
+                self.result.emit("error", "GitHub 파일에 APP_VERSION이 없거나 검증 실패")
+                return
+            if version_key(ver) > version_key(APP_VERSION):
+                os.makedirs(SETTINGS_DIR, exist_ok=True)
+                with open(PENDING_UPDATE_PATH, "w", encoding="utf-8", newline="") as f:
+                    f.write(text)
+                self.result.emit("new", ver)
+            else:
+                self.etag_out = resp.headers.get("ETag", "")
+                self.result.emit("latest", ver)
+        except Exception as e:
+            self.result.emit("error", str(e)[:60])
+
+
+# ------------------------------------------------------------------
 # OCR로 뽑은 텍스트 한 줄 파싱
 # 채팅창은 보통 타임스탬프 없이 다음 중 하나의 형태로 나타남:
 #   1) "[채널] 이름: 메시지"
@@ -406,6 +563,7 @@ def collapse_spaced_hangul(text: str) -> str:
     return _SPACED_HANGUL_RE.sub(lambda m: m.group(1).replace(' ', ''), text)
 
 
+@lru_cache(maxsize=2048)
 def clean_ocr_text(line: str) -> str:
     """OCR 특유의 중복 공백/잡음을 가볍게 정리해서 파싱·번역 정확도를 높임."""
     line = line.strip()
@@ -441,6 +599,7 @@ def clean_ocr_text(line: str) -> str:
     return line
 
 
+@lru_cache(maxsize=2048)
 def looks_like_wrapped_continuation(line: str) -> bool:
     """콜론 기반 헤더("이름:")가 없는 줄이, 채팅창에서 길어서 줄바꿈된 직전
     메시지의 나머지 부분일 가능성이 있는지 판별. 시스템 로그/잡음으로 보이면
@@ -482,6 +641,7 @@ def looks_like_wrapped_continuation(line: str) -> bool:
     return True
 
 
+@lru_cache(maxsize=2048)
 def parse_line(line: str):
     line = line.strip()
     if not line:
@@ -530,6 +690,7 @@ _SYSTEM_MESSAGE_COMPACT = [re.sub(r'\s+', '', p) for p in SYSTEM_MESSAGE_PATTERN
 SYSTEM_MESSAGE_FUZZY_THRESHOLD = 0.72
 
 
+@lru_cache(maxsize=2048)
 def is_system_message(sender: str) -> bool:
     compact_sender = re.sub(r'\s+', '', sender)
     if not compact_sender:
@@ -573,6 +734,7 @@ _NON_CHAT_SENDER_WORDS = {
 _URL_PATTERN = re.compile(r'(https?://|www\.[a-z0-9-]+\.[a-z]{2,}|\.(com|net|org|gg)\b)', re.IGNORECASE)
 
 
+@lru_cache(maxsize=2048)
 def is_addon_or_url_noise(channel: str, sender: str, msg: str) -> bool:
     """채널 대괄호가 없는 "이름: 메시지" 라인 중, 실제 대화가 아니라 애드온
     상태 문구/URL/시스템 안내문일 가능성이 높은 것을 걸러냄."""
@@ -590,37 +752,13 @@ def is_addon_or_url_noise(channel: str, sender: str, msg: str) -> bool:
         compact_msg = re.sub(r'\s+', '', msg)
         if len(compact_msg) >= 8 and compact_msg[-1] in '다.':
             tail = compact_msg.rstrip('.')[-5:]
-            for ending in ("습니다", "했습니다", "됩니다", "입니다", "됩니다"):
+            for ending in ("습니다", "했습니다", "됩니다", "입니다"):
                 cmp_len = min(5, len(ending))
                 if difflib.SequenceMatcher(None, tail[-cmp_len:], ending[-cmp_len:]).ratio() >= 0.6:
                     return True
     return False
 
 
-# 와우 파이어스톰 등 국제 서버에서 흔히 보이는 언어들 위주로 매핑
-LANG_NAMES = {
-    'en': '영어', 'ru': '러시아어', 'es': '스페인어', 'pt': '포르투갈어', 'de': '독일어',
-    'fr': '프랑스어', 'it': '이탈리아어', 'pl': '폴란드어', 'tr': '터키어',
-    'zh-cn': '중국어(간체)', 'zh-tw': '중국어(번체)', 'ja': '일본어', 'ko': '한국어',
-    'nl': '네덜란드어', 'sv': '스웨덴어', 'cs': '체코어', 'uk': '우크라이나어',
-    'ro': '루마니아어', 'hu': '헝가리어', 'el': '그리스어', 'ar': '아랍어', 'th': '태국어',
-    'vi': '베트남어', 'id': '인도네시아어', 'fi': '핀란드어', 'da': '덴마크어', 'no': '노르웨이어',
-    'bg': '불가리아어', 'hr': '크로아티아어', 'sk': '슬로바키아어', 'sr': '세르비아어',
-    'lt': '리투아니아어', 'lv': '라트비아어', 'et': '에스토니아어', 'he': '히브리어',
-    'ca': '카탈루냐어', 'gl': '갈리시아어', 'af': '아프리칸스어', 'sw': '스와힐리어',
-    'tl': '타갈로그어', 'cy': '웨일스어', 'is': '아이슬란드어', 'sq': '알바니아어',
-    'mk': '마케도니아어', 'sl': '슬로베니아어',
-}
-
-
-# ------------------------------------------------------------------
-# 유니코드 문자 블록 기준 1차 언어 판별.
-# 짧고 OCR 노이즈가 섞인 채팅 한 줄에 대해 langdetect(통계 기반) 단독으로는
-# 오판이 잦음 (특히 자모가 몇 개 안 되는 문장). 반면 한글/키릴/한자/가나/
-# 아랍/히브리/그리스/태국 문자는 유니코드 블록만 봐도 확실하게 구분되므로,
-# 이런 스크립트는 여기서 즉시/정확하게 판별하고, 라틴 알파벳 계열(영어/스페인어/
-# 프랑스어 등 서로 겹치는 문자를 쓰는 언어)만 langdetect의 통계 판별에 맡긴다.
-# ------------------------------------------------------------------
 # ------------------------------------------------------------------
 # 유니코드 문자 블록 기준 1차 언어 판별.
 # 짧고 OCR 노이즈가 섞인 채팅 한 줄에 대해 langdetect(통계 기반) 단독으로는
@@ -767,10 +905,6 @@ def detect_lang_code_and_name(text: str):
     return None, '외국어'  # 6개 언어 중 확신 있게 못 고르면 "이해 못함" 취급
 
 
-def detect_lang_name(text: str) -> str:
-    return detect_lang_code_and_name(text)[1]
-
-
 # ------------------------------------------------------------------
 # 화면 영역 드래그 선택 오버레이
 # ------------------------------------------------------------------
@@ -879,12 +1013,22 @@ TESSERACT_LANG_REQUIRED = ["kor", "eng"]
 DEFAULT_OCR_LANGS = ["kor", "eng", "rus", "spa", "por"]
 
 
+_INSTALLED_LANGS_CACHE = None
+
+
 def get_installed_tesseract_langs() -> set:
-    """설치된 Tesseract 언어팩 목록 조회. 실패 시 빈 set (걸러내지 않고 그대로 시도)."""
+    """설치된 Tesseract 언어팩 목록 조회. 실패 시 빈 set (걸러내지 않고 그대로 시도).
+    성공한 결과는 캐시 (영역마다 tesseract --list-langs 를 또 띄우지 않도록)."""
+    global _INSTALLED_LANGS_CACHE
+    if _INSTALLED_LANGS_CACHE:
+        return _INSTALLED_LANGS_CACHE
     try:
-        return set(pytesseract.get_languages(config=''))
+        langs = set(pytesseract.get_languages(config=''))
     except Exception:
         return set()
+    if langs:
+        _INSTALLED_LANGS_CACHE = langs
+    return langs
 
 
 # ------------------------------------------------------------------
@@ -909,6 +1053,7 @@ class OcrCaptureThread(QThread):
         self._running = True
         self.ocr_langs = list(ocr_langs) if ocr_langs else list(TESSERACT_LANG_REQUIRED)
         self.use_cv2_threshold = use_cv2_threshold and CV2_OK
+        self.color_skip_fn = None  # name -> bool: True면 이름 색 샘플링 생략 (GUI가 지정)
         if tesseract_cmd:
             pytesseract.pytesseract.tesseract_cmd = tesseract_cmd
 
@@ -946,8 +1091,11 @@ class OcrCaptureThread(QThread):
         lang_string = self._resolve_lang_string()
         prev_small = None
         last_ocr_ts = 0.0
+        last_text = None
+        same_count = 0
 
         while self._running:
+            ran_ocr = False
             try:
                 shot = sct.grab(self.region)
                 img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
@@ -971,13 +1119,24 @@ class OcrCaptureThread(QThread):
                     ocr_img = self._preprocess(color_img)
                     text, sender_colors = self._extract_confident_text(ocr_img, color_img, lang_string)
                     last_ocr_ts = time.monotonic()
-                    if text.strip():
-                        self.text_captured.emit(text)
+                    ran_ocr = True
+                    # 지난번과 똑같은 결과면 GUI로 다시 보내지 않음 (GUI가 같은 줄을 매번 재파싱/재비교하던 낭비 제거)
+                    if text != last_text:
+                        last_text = text
+                        same_count = 0
+                        if text.strip():
+                            self.text_captured.emit(text)
+                    else:
+                        same_count += 1
                     if sender_colors:
                         self.sender_colors_captured.emit(sender_colors)
             except Exception as e:
                 self.error.emit(f"OCR 오류: {e}")
-            time.sleep(self.interval)
+            # 채팅은 그대로인데 뒤 배경만 움직여서 OCR이 계속 도는 경우: 주기를 늘려 CPU 절약
+            if ran_ocr and same_count >= 3:
+                time.sleep(min(0.9, self.interval * 3))
+            else:
+                time.sleep(self.interval)
 
     # 채팅창 테두리/스크롤바 같은 세로선을 Tesseract가 이 글자들로 잘못 읽는
     # 경우가 흔함. 줄 전체 평균 신뢰도는 멀쩡해도(진짜 내용이 대부분이라)
@@ -986,6 +1145,7 @@ class OcrCaptureThread(QThread):
     _JUNK_TOKENS = {"|", "¦", "︱", "ǀ", "‖", "`", "´", "_", "~"}
     _JUNK_TOKEN_MAX_CONF = 85
 
+    _BRACKET_ONLY_RE = re.compile(r'^\[[^\[\]:]*\]$')
     _NAME_TOKEN_RE = re.compile(r'^\[?([A-Za-z가-힣][A-Za-z가-힣0-9_\-]{1,19}?)\]?:$')
     _BARE_NAME_TOKEN_RE = re.compile(r'^\[?([A-Za-z가-힣][A-Za-z가-힣0-9_\-]{1,19}?)\]?$')
 
@@ -1127,13 +1287,12 @@ class OcrCaptureThread(QThread):
             # "MI"/"ZE"/"213"처럼 형태가 다양해서 특정 단어 목록으로 걸러내는
             # 대신, "콜론이 없는 대괄호 토큰"이라는 구조적 특징만으로 판단.
             try:
-                bracket_only_re = re.compile(r'^\[[^\[\]:]*\]$')
                 idx = 0
                 while (idx < len(kept) - 1 and idx < 3
-                       and bracket_only_re.match(kept[idx][0])):
+                       and self._BRACKET_ONLY_RE.match(kept[idx][0])):
                     idx += 1
                 if idx < len(kept):
-                    cand_word, cand_conf, cand_bbox = kept[idx]
+                    cand_word, _, cand_bbox = kept[idx]
                     m = self._NAME_TOKEN_RE.match(cand_word)
                     if not m:
                         bare = self._BARE_NAME_TOKEN_RE.match(cand_word)
@@ -1147,7 +1306,7 @@ class OcrCaptureThread(QThread):
                     # 신뢰도 문턱을 두지 않는다(너무 엄격하면 색이 거의 안 뽑힘).
                     if m:
                         name = m.group(1).strip().lower()
-                        if name:
+                        if name and not (self.color_skip_fn and self.color_skip_fn(name)):
                             sender_colors[name] = self._sample_name_rgb(color_img, img, cand_bbox)
                         # 줄 평균은 멀쩡한 채널/이름 토큰이 끌어올려서, 메시지 부분이
                         # 전부 잡음(한국어 글자를 엉뚱하게 읽은 것)이어도 통과해버림.
@@ -1192,22 +1351,31 @@ class OcrCaptureThread(QThread):
 
 
 # ------------------------------------------------------------------
-# ------------------------------------------------------------------
 # 마우스 사이드 버튼(M4/M5 등) 누르고 있는 동안 지정한 키 자동 반복 입력
 # ------------------------------------------------------------------
+# 마우스 사이드 버튼 반복 입력 설정 (이름 -> 설정)
+REPEATER_SPECS = {
+    "m4": {"label": "M4", "key": "h", "interval": 0.1, "vk": 0x05, "button": "x1"},
+    # 8키는 스킬(액션바) 키라 GCD 안에서 놓치는 타이밍을 잡으려면 H보다 좀 더 빠르게 반복하는 게 유리
+    "m5": {"label": "M5", "key": "8", "interval": 0.04, "vk": 0x06, "button": "x2"},
+}
+
+
 class MouseButtonRepeaterThread(QThread):
     """마우스 버튼을 누르고 있는 동안 지정한 키를 반복 입력.
-    AutoClickerThread와 마찬가지로 Windows에서는 하드웨어 스캔코드로 보내
-    물리 키 입력과 동일하게 인식되도록 하고(WoW 타겟팅/스킬 등에 필요),
-    안 되는 환경에서는 pynput으로 폴백한다."""
+    Windows에서는 하드웨어 스캔코드로 키를 보내고(WoW 타겟팅/스킬 등에 필요),
+    버튼 상태도 전역 마우스 훅 대신 GetAsyncKeyState 로 직접 읽는다
+    (파이썬 훅은 GIL 경합 때 시스템 전체 마우스를 끊기게 만들 수 있음).
+    Windows가 아니면 pynput 리스너/컨트롤러로 폴백."""
     error = Signal(str)
 
-    def __init__(self, button, key: str, repeat_interval: float = 0.1, label: str = ""):
+    def __init__(self, button, key: str, repeat_interval: float = 0.1, label: str = "", vk=None):
         super().__init__()
         self._running = True
         self._held = False
         self.button = button
         self.key = key
+        self.vk = vk
         self.repeat_interval = repeat_interval
         self.label = label or key
         self._listener = None
@@ -1219,17 +1387,20 @@ class MouseButtonRepeaterThread(QThread):
     def run(self):
         kb = None
         pynput_key = _resolve_autoclick_key(self.key)
+        poll_vk = self.vk if (SCANCODE_INPUT_OK and self.vk) else None
         try:
             if not SCANCODE_INPUT_OK:
                 kb = KeyboardController()
-            self._listener = pynput_mouse.Listener(on_click=self._on_click)
-            self._listener.start()
+            if poll_vk is None:
+                self._listener = pynput_mouse.Listener(on_click=self._on_click)
+                self._listener.start()
         except Exception as e:
             self.error.emit(f"{self.label} 자동 키 초기화 실패: {e}")
             return
 
         while self._running:
-            if self._held:
+            held = bool(_user32.GetAsyncKeyState(poll_vk) & 0x8000) if poll_vk else self._held
+            if held:
                 try:
                     sent = False
                     if SCANCODE_INPUT_OK:
@@ -1252,28 +1423,59 @@ class MouseButtonRepeaterThread(QThread):
         self._running = False
 
 
-class ClickThroughHotkeyThread(QThread):
-    """Ctrl+Alt+L 전역 단축키로 클릭 통과 모드를 토글. 오버레이가 마우스 입력을
-    통과시키는 중에도 이 단축키만으로 다시 꺼낼 수 있어야 하므로, 클릭 통과
-    여부와 무관하게 앱 실행 중 항상 백그라운드에서 동작함."""
-    toggle_requested = Signal()
+class GlobalHotkeyThread(QThread):
+    """전역 단축키 감시 (한 스레드로 통합):
+      Ctrl+Alt+L -> 'click_through' / Ctrl+5 -> 'clicker1' / Ctrl+4 -> 'clicker2'
+    예전엔 단축키마다 pynput 전역 키보드 훅을 따로 3개 걸어서, 키 입력 하나마다
+    파이썬 콜백이 3번 돌았음. Windows에서는 훅 없이 GetAsyncKeyState 폴링으로 처리하고,
+    그 외 환경에서만 pynput GlobalHotKeys(훅 1개)로 폴백. 클릭 통과 모드 중에도
+    항상 동작해야 하므로 앱 실행 내내 돌아간다."""
+    triggered = Signal(str)
     error = Signal(str)
+
+    # 이름 -> 동시에 눌려 있어야 하는 가상키코드들 (0x11=Ctrl, 0x12=Alt)
+    COMBOS = {
+        "click_through": (0x11, 0x12, 0x4C),
+        "clicker1": (0x11, 0x35),
+        "clicker2": (0x11, 0x34),
+    }
 
     def __init__(self):
         super().__init__()
+        self._running = True
         self._hotkey = None
 
     def run(self):
         try:
-            self._hotkey = pynput_keyboard.GlobalHotKeys({
-                '<ctrl>+<alt>+l': self.toggle_requested.emit,
-            })
-            self._hotkey.start()
-            self._hotkey.join()
+            if SCANCODE_INPUT_OK:
+                self._run_polling()
+            else:
+                self._run_pynput()
         except Exception as e:
-            self.error.emit(f"클릭 통과 단축키 초기화 실패: {e}")
+            self.error.emit(f"단축키 초기화 실패: {e}")
+
+    def _run_polling(self):
+        get_state = _user32.GetAsyncKeyState
+        was_down = {name: False for name in self.COMBOS}
+        while self._running:
+            for name, vks in self.COMBOS.items():
+                down = all(get_state(vk) & 0x8000 for vk in vks)
+                if down and not was_down[name]:
+                    self.triggered.emit(name)
+                was_down[name] = down
+            time.sleep(0.02)
+
+    def _run_pynput(self):
+        self._hotkey = pynput_keyboard.GlobalHotKeys({
+            '<ctrl>+<alt>+l': lambda: self.triggered.emit("click_through"),
+            '<ctrl>+5': lambda: self.triggered.emit("clicker1"),
+            '<ctrl>+4': lambda: self.triggered.emit("clicker2"),
+        })
+        self._hotkey.start()
+        self._hotkey.join()
 
     def stop(self):
+        self._running = False
         if self._hotkey:
             self._hotkey.stop()
 
@@ -1393,33 +1595,6 @@ class AutoClickerThread(QThread):
 
     def stop(self):
         self._running = False
-
-
-class AutoClickerHotkeyThread(QThread):
-    """지정한 전역 단축키(기본 Ctrl+5)로 자동 클릭(연타) 시작/중지를 토글.
-    hotkey_str에 pynput 형식의 조합키 문자열(예: '<ctrl>+5', '<ctrl>+4')을 넘기면
-    여러 개의 자동 클릭 슬롯을 서로 다른 단축키로 독립 운용할 수 있음."""
-    toggle_requested = Signal()
-    error = Signal(str)
-
-    def __init__(self, hotkey_str: str = '<ctrl>+5'):
-        super().__init__()
-        self._hotkey = None
-        self.hotkey_str = hotkey_str
-
-    def run(self):
-        try:
-            self._hotkey = pynput_keyboard.GlobalHotKeys({
-                self.hotkey_str: self.toggle_requested.emit,
-            })
-            self._hotkey.start()
-            self._hotkey.join()
-        except Exception as e:
-            self.error.emit(f"자동 클릭 단축키 초기화 실패: {e}")
-
-    def stop(self):
-        if self._hotkey:
-            self._hotkey.stop()
 
 
 def find_wow_window_hwnd():
@@ -1889,6 +2064,8 @@ class TranslateManager(QObject):
         self.gemini_model = (gemini_model or "").strip() or GEMINI_MODEL
         self.gemini_tier = "free"
         self._executor = ThreadPoolExecutor(max_workers=max_workers)
+        # 요청마다 TLS 연결을 새로 맺지 않도록 세션(커넥션 풀) 재사용
+        self._http = requests.Session()
         self._stopped = False
         self.gemini_api_key = gemini_api_key
         # 폴백용 구글: 몰릴 때 순간 차단을 피하려고 토큰버킷(버스트 6건, 이후 초당 3건)
@@ -1963,7 +2140,6 @@ class TranslateManager(QObject):
             return
         self._executor.submit(self._reverse_job, ko_text, target_code, target_name, prefix)
 
-    # ---- 폴백: Gemini가 한도/오류로 못 쓸 때만 쓰는 구글 → 마이메모리 ----
     # ---- 개별 엔진 호출 ----
     _GOOGLE_ERROR_SIGNS = (
         "server error", "that's an error", "that's all we know",
@@ -1976,18 +2152,13 @@ class TranslateManager(QObject):
         low = text.lower()
         return any(sign in low for sign in self._GOOGLE_ERROR_SIGNS)
 
-    def _google_throttle_wait(self):
-        """레이드처럼 채팅이 몰릴 때는 버스트로 빠르게 통과시키고, 그 이후엔
-        완만하게 속도를 늦추는 토큰버킷 방식."""
-        self._google_bucket.wait_for_token()
-
     def _translate_google(self, msg: str, _attempt: int = 0):
         if GoogleTranslator is None:
             return None
         now0 = time.monotonic()
         if now0 < self._google_circuit_open_until:
             return None  # 최근에 계속 막혀서 쿨다운 중 - 바로 포기하고 다음 엔진으로
-        self._google_throttle_wait()
+        self._google_bucket.wait_for_token()
         max_attempts = 3
         try:
             result = GoogleTranslator(source='auto', target='ko').translate(msg)
@@ -2052,11 +2223,6 @@ class TranslateManager(QObject):
             self.engine_error.emit(f"마이메모리 번역도 실패: {str(e)[:40]}")
             return None
 
-    def _gemini_throttle_wait(self):
-        """레이드처럼 채팅이 몰릴 때는 버스트로 빠르게 통과시키고, 그 이후엔
-        완만하게 속도를 늦추는 토큰버킷 방식."""
-        self._gemini_bucket.wait_for_token()
-
     def _translate_gemini(self, msg: str, _retry: bool = True, system_prompt: str = None,
                            _rate_limit_attempt: int = 0, _skip_throttle: bool = False):
         if not self.gemini_api_key:
@@ -2065,9 +2231,9 @@ class TranslateManager(QObject):
         if time.monotonic() < self._gemini_cooldown_until:
             return None  # 한도 초과 쿨다운 중 - 바로 폴백으로
         if not _skip_throttle:
-            self._gemini_throttle_wait()
+            self._gemini_bucket.wait_for_token()
         try:
-            resp = requests.post(
+            resp = self._http.post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{self.gemini_model}:generateContent",
                 params={"key": self.gemini_api_key},
                 json={
@@ -2237,7 +2403,7 @@ class TranslateManager(QObject):
         # 2) 구글 (회로차단기로 막혀 있으면 건너뜀)
         if GoogleTranslator is not None and time.monotonic() >= self._google_circuit_open_until:
             try:
-                self._google_throttle_wait()
+                self._google_bucket.wait_for_token()
                 r = self._call_with_timeout(
                     lambda: GoogleTranslator(source='ko', target=target_code).translate(text)
                 )
@@ -2276,6 +2442,10 @@ class TranslateManager(QObject):
         self._stopped = True
         self._executor.shutdown(wait=False, cancel_futures=True)
         self._blocking_call_executor.shutdown(wait=False, cancel_futures=True)
+        try:
+            self._http.close()
+        except Exception:
+            pass
 
 
 # ------------------------------------------------------------------
@@ -2294,6 +2464,9 @@ class OutlinedTextDelegate(QStyledItemDelegate):
     def __init__(self, overlay_widget, parent=None):
         super().__init__(parent)
         self.overlay_widget = overlay_widget
+        # 항목마다 매 paint/sizeHint 때 HTML을 다시 파싱하던 것을 캐시 (200줄 x 스크롤/리사이즈/추가마다 반복됨)
+        self._doc_cache = {}
+        self._size_cache = {}
 
     def _resolve_fg(self, index):
         w = self.overlay_widget
@@ -2307,6 +2480,18 @@ class OutlinedTextDelegate(QStyledItemDelegate):
         return QColor(fg_data)
 
     def _build_doc(self, text, font, width, color, hilite=None):
+        line_h = getattr(self.overlay_widget, "line_spacing_percent", 100)
+        key = (text, font.key(), int(width), color.name(),
+               tuple(hilite) if hilite else None, line_h)
+        doc = self._doc_cache.get(key)
+        if doc is None:
+            if len(self._doc_cache) > 500:
+                self._doc_cache.clear()
+            doc = self._make_doc(text, font, width, color, hilite)
+            self._doc_cache[key] = doc
+        return doc
+
+    def _make_doc(self, text, font, width, color, hilite=None):
         """hilite = (start, end, color_hex) 이면 그 구간(닉네임)만 다른
         색으로 칠함. 전역 "글자 색상 직접 지정"을 켜둬도 닉네임 강조는
         그대로 보여야 의미가 있으므로, 여기서는 무시하지 않고 항상 적용한다
@@ -2378,16 +2563,28 @@ class OutlinedTextDelegate(QStyledItemDelegate):
         width = option.rect.width()
         if width <= 0:
             return super().sizeHint(option, index)
-        doc = self._build_doc(text, option.font, width, QColor("#ffffff"))
-        h = int(doc.size().height()) + 8  # 상하 여백
+        line_h = getattr(self.overlay_widget, "line_spacing_percent", 100)
+        key = (text, option.font.key(), width, line_h)
+        h = self._size_cache.get(key)
+        if h is None:
+            if len(self._size_cache) > 1000:
+                self._size_cache.clear()
+            doc = self._make_doc(text, option.font, width, QColor("#ffffff"))
+            h = int(doc.size().height()) + 8  # 상하 여백
+            self._size_cache[key] = h
         return QSize(width, max(h, option.fontMetrics.height() + 8))
 
 
 class ChatOverlayWidget(QWidget):
-    MAX_SEEN = 400
+    MAX_SEEN = 600
 
     def __init__(self):
         super().__init__()
+        # 이동/리사이즈 중 매 픽셀마다 설정 파일을 쓰던 것을 멈춘 뒤 한 번만 저장하도록 지연
+        self._geom_timer = QTimer(self)
+        self._geom_timer.setSingleShot(True)
+        self._geom_timer.setInterval(400)
+        self._geom_timer.timeout.connect(self._save_geometry)
         self.setWindowTitle("WoW 채팅 번역 (OCR)")
         self.setWindowFlags(
             Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
@@ -2495,10 +2692,11 @@ class ChatOverlayWidget(QWidget):
         # 최종 색을 안정시키기 위한 용도.
         self._auto_color_history = {}
 
-        self.m4_repeater_thread = None
-        self.m4_repeater_enabled = self.settings.value("m4_repeater_enabled", False, bool)
-        self.m5_repeater_thread = None
-        self.m5_repeater_enabled = self.settings.value("m5_repeater_enabled", False, bool)
+        self.repeater_threads = {}
+        self.repeater_enabled = {
+            name: self.settings.value(f"{name}_repeater_enabled", False, bool)
+            for name in REPEATER_SPECS
+        }
         self.click_through_enabled = False  # 재시작마다 항상 꺼진 상태로 시작 (락아웃 방지)
         self.last_foreign_lang_code = None
         self._last_engine_error = ""
@@ -2508,17 +2706,18 @@ class ChatOverlayWidget(QWidget):
         self.ocr_min_msg_conf = int(self.settings.value("ocr_min_msg_conf", 65))
         self.hotkey_thread = None
 
-        self.auto_clicker_thread = None
-        self.auto_clicker_enabled = False  # 재시작마다 항상 꺼진 상태로 시작 (오작동 방지)
-        self.auto_clicker_key = self.settings.value("auto_clicker_key", "h", str)
-        self.auto_clicker_speed = float(self.settings.value("auto_clicker_speed", 10.0))
-        self.auto_clicker_hotkey_thread = None
-
-        self.auto_clicker2_thread = None
-        self.auto_clicker2_enabled = False  # 재시작마다 항상 꺼진 상태로 시작 (오작동 방지)
-        self.auto_clicker2_key = self.settings.value("auto_clicker2_key", self.auto_clicker_key, str)
-        self.auto_clicker2_speed = float(self.settings.value("auto_clicker2_speed", 10.0))
-        self.auto_clicker2_hotkey_thread = None
+        # 연타 슬롯 (1: Ctrl+5, 2: Ctrl+4). 재시작마다 항상 꺼진 상태로 시작 (오작동 방지)
+        _key1 = self.settings.value("auto_clicker_key", "h", str)
+        self.clickers = {
+            1: {"label": "연타1", "hotkey": "Ctrl+5", "thread": None, "enabled": False, "dot": None,
+                "key": _key1, "key_setting": "auto_clicker_key",
+                "speed": float(self.settings.value("auto_clicker_speed", 10.0)),
+                "speed_setting": "auto_clicker_speed"},
+            2: {"label": "연타2", "hotkey": "Ctrl+4", "thread": None, "enabled": False, "dot": None,
+                "key": self.settings.value("auto_clicker2_key", _key1, str), "key_setting": "auto_clicker2_key",
+                "speed": float(self.settings.value("auto_clicker2_speed", 10.0)),
+                "speed_setting": "auto_clicker2_speed"},
+        }
 
         # 연타1/연타2 공통: 지정한 창(기본 WoW)이 포커스일 때만 실제로 키 전송
         val = self.settings.value("autoclick_focus_only", True)
@@ -2529,6 +2728,9 @@ class ChatOverlayWidget(QWidget):
         # 백그라운드 전송: 와우가 포커스가 아니어도(다른 모니터에서 작업 중이어도) 와우 창에만 키 전송
         self.autoclick_background = self.settings.value("autoclick_background", False, bool)
 
+        self.auto_update_enabled = self.settings.value("auto_update_enabled", True, bool)
+        self._update_thread = None
+        self._pending_version = read_pending_version()
         self._build_ui()
         self._restore_geometry()
         self._refresh_region_borders()
@@ -2536,27 +2738,113 @@ class ChatOverlayWidget(QWidget):
         if not OCR_LIBS_OK:
             self.hint_label.setText(f"OCR 라이브러리 로드 실패: {OCR_IMPORT_ERROR}")
 
-        if self.m4_repeater_enabled and PYNPUT_OK:
-            self._start_m4_repeater()
-
-        if self.m5_repeater_enabled and PYNPUT_OK:
-            self._start_m5_repeater()
-
         if PYNPUT_OK:
-            self.hotkey_thread = ClickThroughHotkeyThread()
-            self.hotkey_thread.toggle_requested.connect(self._toggle_click_through)
-            self.hotkey_thread.error.connect(lambda e: self.hint_label.setText(e))
+            for name, on in self.repeater_enabled.items():
+                if on:
+                    self._start_repeater(name)
+
+            self.hotkey_thread = GlobalHotkeyThread()
+            self.hotkey_thread.triggered.connect(self._on_global_hotkey)
+            self.hotkey_thread.error.connect(self._show_hint)
             self.hotkey_thread.start()
 
-            self.auto_clicker_hotkey_thread = AutoClickerHotkeyThread('<ctrl>+5')
-            self.auto_clicker_hotkey_thread.toggle_requested.connect(self._toggle_auto_clicker)
-            self.auto_clicker_hotkey_thread.error.connect(lambda e: self.hint_label.setText(e))
-            self.auto_clicker_hotkey_thread.start()
+        # 실행이 안정된 뒤(8초 후) 한 번만 업데이트 확인 - 시작 시 CPU/네트워크 경합 방지
+        if self.auto_update_enabled:
+            QTimer.singleShot(8000, lambda: self._check_update(False))
 
-            self.auto_clicker2_hotkey_thread = AutoClickerHotkeyThread('<ctrl>+4')
-            self.auto_clicker2_hotkey_thread.toggle_requested.connect(self._toggle_auto_clicker2)
-            self.auto_clicker2_hotkey_thread.error.connect(lambda e: self.hint_label.setText(e))
-            self.auto_clicker2_hotkey_thread.start()
+    # ---------------- 버전 관리 / 업데이트 / 롤백 ----------------
+    def _check_update(self, manual: bool = False):
+        if self._update_thread and self._update_thread.isRunning():
+            return
+        etag = "" if manual else self.settings.value("update_etag", "", str)
+        th = UpdateCheckThread(etag, force=manual)
+        th.result.connect(lambda status, info, m=manual: self._on_update_result(status, info, m))
+        self._update_thread = th
+        if manual:
+            self.hint_label.setText("업데이트 확인 중...")
+        th.start()
+
+    def _on_update_result(self, status: str, info: str, manual: bool):
+        if status == "new":
+            self._pending_version = info
+            if self.auto_update_enabled:
+                self.hint_label.setText(f"새 버전 v{info} 받음 - 다음 실행 때 자동 적용 (우클릭 → 버전 관리 → 지금 적용)")
+            else:
+                self.hint_label.setText(f"새 버전 v{info} 받음 - 우클릭 → 버전 관리 → 지금 적용")
+        elif status == "latest":
+            th = self._update_thread
+            if th and th.etag_out:
+                self.settings.setValue("update_etag", th.etag_out)
+            if manual:
+                self.hint_label.setText(f"최신 버전입니다 (v{APP_VERSION})")
+        elif manual:
+            self.hint_label.setText(f"업데이트 확인 실패: {info}")
+
+    def _toggle_auto_update(self):
+        self.auto_update_enabled = not self.auto_update_enabled
+        self.settings.setValue("auto_update_enabled", self.auto_update_enabled)
+
+    def _restart_app(self):
+        self.close()          # closeEvent 에서 위치/설정 저장 + 스레드 정리
+        restart_app()
+        QApplication.quit()
+
+    def _apply_pending_now(self):
+        if not self._pending_version:
+            return
+        try:
+            ok = apply_pending_update(force=True)
+        except Exception as e:
+            self.hint_label.setText(f"업데이트 적용 실패: {str(e)[:50]}")
+            return
+        if ok:
+            self._restart_app()
+        else:
+            self.hint_label.setText("업데이트 적용 실패 - 받아둔 파일이 유효하지 않습니다")
+
+    def _rollback_to(self, ver: str, path: str):
+        r = QMessageBox.question(
+            self, "이전 버전으로 되돌리기",
+            f"v{ver} 으로 되돌리고 재시작할까요?\n(현재 v{APP_VERSION}은 versions 폴더에 보관됩니다)",
+        )
+        if r != QMessageBox.Yes:
+            return
+        try:
+            archive_current_version()
+            install_file_over_self(path)
+        except Exception as e:
+            self.hint_label.setText(f"되돌리기 실패: {str(e)[:50]}")
+            return
+        # 되돌린 직후 자동 업데이트가 다시 최신으로 덮어쓰지 않도록 끔
+        self.auto_update_enabled = False
+        self.settings.setValue("auto_update_enabled", False)
+        try:
+            os.remove(PENDING_UPDATE_PATH)
+        except OSError:
+            pass
+        self._restart_app()
+
+    def _open_versions_dir(self):
+        os.makedirs(VERSIONS_DIR, exist_ok=True)
+        if sys.platform == "win32":
+            os.startfile(VERSIONS_DIR)
+
+    def _show_hint(self, msg: str):
+        self.hint_label.setText(msg)
+
+    def _on_global_hotkey(self, name: str):
+        if name == "click_through":
+            self._toggle_click_through()
+        elif name == "clicker1":
+            self._toggle_clicker(1)
+        elif name == "clicker2":
+            self._toggle_clicker(2)
+
+    @staticmethod
+    def _stop_thread(th):
+        if th:
+            th.stop()
+            th.wait(1000)
 
     def _load_regions(self):
         count = self.settings.value("region_count", 0)
@@ -2634,15 +2922,12 @@ class ChatOverlayWidget(QWidget):
         bar_layout.addWidget(self.title_label)
         bar_layout.addStretch()
 
-        self.autoclick_dot = QLabel("연타1 ●")
-        self.autoclick_dot.setStyleSheet("color: #888; font-size: 12px;")
-        self.autoclick_dot.setToolTip("자동 클릭(연타1): 꺼짐 (Ctrl+5로 시작)")
-        bar_layout.addWidget(self.autoclick_dot)
-
-        self.autoclick2_dot = QLabel("연타2 ●")
-        self.autoclick2_dot.setStyleSheet("color: #888; font-size: 12px;")
-        self.autoclick2_dot.setToolTip("자동 클릭(연타2): 꺼짐 (Ctrl+4로 시작)")
-        bar_layout.addWidget(self.autoclick2_dot)
+        for c in self.clickers.values():
+            dot = QLabel(f"{c['label']} ●")
+            dot.setStyleSheet("color: #888; font-size: 12px;")
+            dot.setToolTip(f"자동 클릭({c['label']}): 꺼짐 ({c['hotkey']}로 시작)")
+            bar_layout.addWidget(dot)
+            c["dot"] = dot
 
         self.status_dot = QLabel("●")
         self.status_dot.setStyleSheet("color: #888; font-size: 12px;")
@@ -3163,54 +3448,66 @@ class ChatOverlayWidget(QWidget):
         min_words_action.triggered.connect(self._toggle_min_words_filter)
         translate_menu.addAction(min_words_action)
 
+        # --- 버전 관리 ---
+        ver_menu = menu.addMenu(f"버전 관리 (v{APP_VERSION})")
+
+        check_action = QAction("업데이트 확인", self)
+        check_action.triggered.connect(lambda checked=False: self._check_update(True))
+        ver_menu.addAction(check_action)
+
+        auto_update_action = QAction("자동 업데이트 (실행 시 확인, 다음 실행 때 적용)", self)
+        auto_update_action.setCheckable(True)
+        auto_update_action.setChecked(self.auto_update_enabled)
+        auto_update_action.triggered.connect(self._toggle_auto_update)
+        ver_menu.addAction(auto_update_action)
+
+        if self._pending_version:
+            apply_action = QAction(f"v{self._pending_version} 지금 적용하고 재시작", self)
+            apply_action.triggered.connect(self._apply_pending_now)
+            ver_menu.addAction(apply_action)
+
+        rollback_menu = ver_menu.addMenu("이전 버전으로 되돌리기")
+        local_versions = list_local_versions()
+        if local_versions:
+            for _ver, _path in local_versions:
+                a = QAction(f"v{_ver}", self)
+                a.triggered.connect(lambda checked=False, v=_ver, p=_path: self._rollback_to(v, p))
+                rollback_menu.addAction(a)
+        else:
+            none_action = QAction("보관된 이전 버전 없음", self)
+            none_action.setEnabled(False)
+            rollback_menu.addAction(none_action)
+
+        folder_action = QAction("버전 폴더 열기", self)
+        folder_action.setEnabled(sys.platform == "win32")
+        folder_action.triggered.connect(self._open_versions_dir)
+        ver_menu.addAction(folder_action)
+
         # --- 자동 클릭 ---
         autoclick_root_menu = menu.addMenu("자동 클릭")
 
-        autoclick_menu = autoclick_root_menu.addMenu(
-            f"연타1 [{autoclick_key_display(self.auto_clicker_key)}, "
-            f"{self.auto_clicker_speed:.1f}회/초]"
-        )
-        autoclick_toggle_action = QAction(
-            "자동 클릭 중지 (Ctrl+5)" if self.auto_clicker_enabled else "자동 클릭 시작 (Ctrl+5)", self
-        )
-        autoclick_toggle_action.setCheckable(True)
-        autoclick_toggle_action.setChecked(self.auto_clicker_enabled)
-        autoclick_toggle_action.setEnabled(PYNPUT_OK)
-        if not PYNPUT_OK:
-            autoclick_toggle_action.setText("자동 클릭 (pynput 필요)")
-        autoclick_toggle_action.triggered.connect(self._toggle_auto_clicker)
-        autoclick_menu.addAction(autoclick_toggle_action)
+        for slot, c in self.clickers.items():
+            sub = autoclick_root_menu.addMenu(
+                f"{c['label']} [{autoclick_key_display(c['key'])}, {c['speed']:.1f}회/초]"
+            )
+            toggle = QAction(
+                f"자동 클릭 중지 ({c['hotkey']})" if c["enabled"] else f"자동 클릭 시작 ({c['hotkey']})", self
+            )
+            toggle.setCheckable(True)
+            toggle.setChecked(c["enabled"])
+            toggle.setEnabled(PYNPUT_OK)
+            if not PYNPUT_OK:
+                toggle.setText("자동 클릭 (pynput 필요)")
+            toggle.triggered.connect(lambda checked=False, s=slot: self._toggle_clicker(s))
+            sub.addAction(toggle)
 
-        autoclick_key_action = QAction("연타 키 변경...", self)
-        autoclick_key_action.triggered.connect(self._choose_autoclick_key)
-        autoclick_menu.addAction(autoclick_key_action)
+            key_action = QAction("연타 키 변경...", self)
+            key_action.triggered.connect(lambda checked=False, s=slot: self._choose_clicker_key(s))
+            sub.addAction(key_action)
 
-        autoclick_speed_action = QAction("연타 속도 변경...", self)
-        autoclick_speed_action.triggered.connect(self._choose_autoclick_speed)
-        autoclick_menu.addAction(autoclick_speed_action)
-
-        autoclick2_menu = autoclick_root_menu.addMenu(
-            f"연타2 [{autoclick_key_display(self.auto_clicker2_key)}, "
-            f"{self.auto_clicker2_speed:.1f}회/초]"
-        )
-        autoclick2_toggle_action = QAction(
-            "자동 클릭 중지 (Ctrl+4)" if self.auto_clicker2_enabled else "자동 클릭 시작 (Ctrl+4)", self
-        )
-        autoclick2_toggle_action.setCheckable(True)
-        autoclick2_toggle_action.setChecked(self.auto_clicker2_enabled)
-        autoclick2_toggle_action.setEnabled(PYNPUT_OK)
-        if not PYNPUT_OK:
-            autoclick2_toggle_action.setText("자동 클릭 (pynput 필요)")
-        autoclick2_toggle_action.triggered.connect(self._toggle_auto_clicker2)
-        autoclick2_menu.addAction(autoclick2_toggle_action)
-
-        autoclick2_key_action = QAction("연타 키 변경...", self)
-        autoclick2_key_action.triggered.connect(self._choose_autoclick2_key)
-        autoclick2_menu.addAction(autoclick2_key_action)
-
-        autoclick2_speed_action = QAction("연타 속도 변경...", self)
-        autoclick2_speed_action.triggered.connect(self._choose_autoclick2_speed)
-        autoclick2_menu.addAction(autoclick2_speed_action)
+            speed_action = QAction("연타 속도 변경...", self)
+            speed_action.triggered.connect(lambda checked=False, s=slot: self._choose_clicker_speed(s))
+            sub.addAction(speed_action)
 
         autoclick_root_menu.addSeparator()
 
@@ -3240,19 +3537,13 @@ class ChatOverlayWidget(QWidget):
         # --- 입력/매크로 ---
         input_menu = menu.addMenu("입력/매크로")
 
-        m4_action = QAction("M4 누르고 있으면 H키 자동입력", self)
-        m4_action.setCheckable(True)
-        m4_action.setChecked(self.m4_repeater_enabled)
-        m4_action.setEnabled(PYNPUT_OK)
-        m4_action.triggered.connect(self._toggle_m4_repeater)
-        input_menu.addAction(m4_action)
-
-        m5_action = QAction("M5 누르고 있으면 8키 자동입력", self)
-        m5_action.setCheckable(True)
-        m5_action.setChecked(self.m5_repeater_enabled)
-        m5_action.setEnabled(PYNPUT_OK)
-        m5_action.triggered.connect(self._toggle_m5_repeater)
-        input_menu.addAction(m5_action)
+        for name, spec in REPEATER_SPECS.items():
+            act = QAction(f"{spec['label']} 누르고 있으면 {spec['key'].upper()}키 자동입력", self)
+            act.setCheckable(True)
+            act.setChecked(self.repeater_enabled[name])
+            act.setEnabled(PYNPUT_OK)
+            act.triggered.connect(lambda checked=False, n=name: self._toggle_repeater(n))
+            input_menu.addAction(act)
 
         click_through_action = QAction("클릭 통과 모드 (Ctrl+Alt+L로 켜고 끔)", self)
         click_through_action.setCheckable(True)
@@ -3463,12 +3754,18 @@ class ChatOverlayWidget(QWidget):
             thread.sender_colors_captured.connect(self._on_sender_colors_captured)
             thread.error.connect(lambda e: self.hint_label.setText(e))
             thread.missing_langs.connect(self._on_missing_langs)
+            thread.color_skip_fn = self._should_skip_color_sampling
             thread.start()
             self.ocr_threads.append(thread)
 
         self.watching = True
         self.status_dot.setStyleSheet("color: #4CAF50; font-size: 12px;")
         self._refresh_hint()
+
+    def _should_skip_color_sampling(self, name: str) -> bool:
+        """OCR 스레드에서 호출(읽기만 함). 자동 색 감지를 껐거나 이미 직업이 확정된
+        닉네임은 매 프레임 이름 색을 다시 뽑을 필요가 없음 (수동/기록값이 항상 우선)."""
+        return (not self.auto_sender_colors_enabled) or (name in self.sender_class_map)
 
     def _stop_watch(self):
         for thread in self.ocr_threads:
@@ -3586,66 +3883,32 @@ class ChatOverlayWidget(QWidget):
             f"Tesseract에 설치 안 된 언어팩: {names} (UB-Mannheim 설치 시 '추가 언어 데이터'에서 체크 필요)"
         )
 
-    def _toggle_m4_repeater(self):
+    def _toggle_repeater(self, name: str):
         if not PYNPUT_OK:
             self.hint_label.setText(f"pynput 라이브러리가 없습니다: {PYNPUT_IMPORT_ERROR}")
             return
-        if self.m4_repeater_thread:
-            self._stop_m4_repeater()
+        if self.repeater_threads.get(name):
+            self._stop_repeater(name)
         else:
-            self._start_m4_repeater()
+            self._start_repeater(name)
 
-    def _start_m4_repeater(self):
-        self.m4_repeater_thread = MouseButtonRepeaterThread(
-            button=pynput_mouse.Button.x1, key='h', repeat_interval=0.1, label="M4"
+    def _start_repeater(self, name: str):
+        spec = REPEATER_SPECS[name]
+        th = MouseButtonRepeaterThread(
+            button=getattr(pynput_mouse.Button, spec["button"]), key=spec["key"],
+            repeat_interval=spec["interval"], label=spec["label"], vk=spec["vk"],
         )
-        self.m4_repeater_thread.error.connect(lambda e: self.hint_label.setText(e))
-        self.m4_repeater_thread.start()
-        self.m4_repeater_enabled = True
-        self.settings.setValue("m4_repeater_enabled", True)
+        th.error.connect(self._show_hint)
+        th.start()
+        self.repeater_threads[name] = th
+        self.repeater_enabled[name] = True
+        self.settings.setValue(f"{name}_repeater_enabled", True)
 
-    def _stop_m4_repeater(self):
-        if self.m4_repeater_thread:
-            self.m4_repeater_thread.stop()
-            self.m4_repeater_thread.wait(1000)
-            self.m4_repeater_thread = None
-        self.m4_repeater_enabled = False
-        self.settings.setValue("m4_repeater_enabled", False)
+    def _stop_repeater(self, name: str):
+        self._stop_thread(self.repeater_threads.pop(name, None))
+        self.repeater_enabled[name] = False
+        self.settings.setValue(f"{name}_repeater_enabled", False)
 
-    def _toggle_m5_repeater(self):
-        if not PYNPUT_OK:
-            self.hint_label.setText(f"pynput 라이브러리가 없습니다: {PYNPUT_IMPORT_ERROR}")
-            return
-        if self.m5_repeater_thread:
-            self._stop_m5_repeater()
-        else:
-            self._start_m5_repeater()
-
-    def _start_m5_repeater(self):
-        # 8키는 스킬(액션바) 키라 GCD 안에서 놓치는 타이밍을 잡으려면 H보다
-        # 좀 더 빠르게 반복하는 게 유리 (연타2 설정 때와 동일한 이유)
-        self.m5_repeater_thread = MouseButtonRepeaterThread(
-            button=pynput_mouse.Button.x2, key='8', repeat_interval=0.04, label="M5"
-        )
-        self.m5_repeater_thread.error.connect(lambda e: self.hint_label.setText(e))
-        self.m5_repeater_thread.start()
-        self.m5_repeater_enabled = True
-        self.settings.setValue("m5_repeater_enabled", True)
-
-    def _stop_m5_repeater(self):
-        if self.m5_repeater_thread:
-            self.m5_repeater_thread.stop()
-            self.m5_repeater_thread.wait(1000)
-            self.m5_repeater_thread = None
-        self.m5_repeater_enabled = False
-        self.settings.setValue("m5_repeater_enabled", False)
-
-    # --- 클릭 통과 모드 (Ctrl+Alt+L 로 켜고 끔) ---
-    #
-    # setWindowFlags(Qt.WindowTransparentForInput) + show() 방식은 토글할 때마다
-    # 네이티브 창(HWND)을 파괴하고 새로 만드는데, 이 오버레이는 반투명 배경이라
-    # 이미 계층형 창(WS_EX_LAYERED)이라서 몇 번 토글하다 보면 Windows에서 확장
-    # 스타일이 꼬여 꺼도 우클릭이 안 먹는 문제가 있었음.
     # --- 클릭 통과 모드 (Ctrl+Alt+L 로 켜고 끔) ---
     #
     # Qt의 WA_TransparentForMouseEvents "위젯 속성"은 같은 창 안의 다른 위젯으로만
@@ -3691,49 +3954,51 @@ class ChatOverlayWidget(QWidget):
             # win32가 아닌 환경(참고용) - Qt 위젯 속성 방식 (완전한 통과는 아님)
             self.setAttribute(Qt.WA_TransparentForMouseEvents, enable)
 
-    # --- 자동 클릭(연타1) - Ctrl+5로 켜고 끔 ---
-    def _toggle_auto_clicker(self):
+    # --- 자동 클릭(연타) 슬롯 공통 처리: 연타1(Ctrl+5) / 연타2(Ctrl+4) ---
+    def _toggle_clicker(self, slot: int):
         if not PYNPUT_OK:
             self.hint_label.setText(f"pynput 라이브러리가 없습니다: {PYNPUT_IMPORT_ERROR}")
             return
-        if self.auto_clicker_thread:
-            self._stop_auto_clicker()
+        if self.clickers[slot]["thread"]:
+            self._stop_clicker(slot)
         else:
-            self._start_auto_clicker()
+            self._start_clicker(slot)
 
-    def _start_auto_clicker(self):
-        self.auto_clicker_thread = AutoClickerThread(
-            key=self.auto_clicker_key, speed=self.auto_clicker_speed,
+    def _start_clicker(self, slot: int):
+        c = self.clickers[slot]
+        th = AutoClickerThread(
+            key=c["key"], speed=c["speed"],
             focus_check_enabled=self.autoclick_focus_only,
             focus_keywords=self.autoclick_focus_keywords_str.split(';'),
             background_mode=self.autoclick_background,
         )
-        self.auto_clicker_thread.error.connect(lambda e: self.hint_label.setText(e))
-        self.auto_clicker_thread.start()
-        self.auto_clicker_enabled = True
-        disp = autoclick_key_display(self.auto_clicker_key)
-        self.autoclick_dot.setStyleSheet("color: #4CAF50; font-size: 12px;")
-        self.autoclick_dot.setToolTip(
-            f"자동 클릭(연타1): 켜짐 [{disp}, {self.auto_clicker_speed:.1f}회/초] (Ctrl+5로 중지)"
+        th.error.connect(self._show_hint)
+        th.start()
+        c["thread"] = th
+        c["enabled"] = True
+        disp = autoclick_key_display(c["key"])
+        c["dot"].setStyleSheet("color: #4CAF50; font-size: 12px;")
+        c["dot"].setToolTip(
+            f"자동 클릭({c['label']}): 켜짐 [{disp}, {c['speed']:.1f}회/초] ({c['hotkey']}로 중지)"
         )
         self.hint_label.setText(
-            f"자동 클릭(연타1) 시작: [{disp}] {self.auto_clicker_speed:.1f}회/초 (Ctrl+5로 중지)"
+            f"자동 클릭({c['label']}) 시작: [{disp}] {c['speed']:.1f}회/초 ({c['hotkey']}로 중지)"
         )
 
-    def _stop_auto_clicker(self):
-        if self.auto_clicker_thread:
-            self.auto_clicker_thread.stop()
-            self.auto_clicker_thread.wait(1000)
-            self.auto_clicker_thread = None
-        self.auto_clicker_enabled = False
-        self.autoclick_dot.setStyleSheet("color: #888; font-size: 12px;")
-        self.autoclick_dot.setToolTip("자동 클릭(연타1): 꺼짐 (Ctrl+5로 시작)")
-        self.hint_label.setText("자동 클릭(연타1) 중지 (Ctrl+5로 다시 시작)")
+    def _stop_clicker(self, slot: int):
+        c = self.clickers[slot]
+        self._stop_thread(c["thread"])
+        c["thread"] = None
+        c["enabled"] = False
+        c["dot"].setStyleSheet("color: #888; font-size: 12px;")
+        c["dot"].setToolTip(f"자동 클릭({c['label']}): 꺼짐 ({c['hotkey']}로 시작)")
+        self.hint_label.setText(f"자동 클릭({c['label']}) 중지 ({c['hotkey']}로 다시 시작)")
 
-    def _choose_autoclick_key(self):
-        current = 'space' if self.auto_clicker_key == ' ' else self.auto_clicker_key
+    def _choose_clicker_key(self, slot: int):
+        c = self.clickers[slot]
+        current = 'space' if c["key"] == ' ' else c["key"]
         text, ok = QInputDialog.getText(
-            self, "연타1 키 설정",
+            self, f"{c['label']} 키 설정",
             "누를 키 입력 (예: h, space, enter, tab, shift, ctrl, alt, esc)",
             text=current,
         )
@@ -3742,139 +4007,48 @@ class ChatOverlayWidget(QWidget):
         key = text.strip().lower()
         special_names = {'space', 'enter', 'shift', 'ctrl', 'alt', 'tab', 'esc'}
         if key == 'space':
-            self.auto_clicker_key = ' '
-        elif key in special_names:
-            self.auto_clicker_key = key
-        elif len(key) == 1:
-            self.auto_clicker_key = key
+            c["key"] = ' '
+        elif key in special_names or len(key) == 1:
+            c["key"] = key
         else:
             self.hint_label.setText(
                 "키는 한 글자거나 space/enter/tab/shift/ctrl/alt/esc 중 하나여야 합니다"
             )
             return
-        self.settings.setValue("auto_clicker_key", self.auto_clicker_key)
-        disp = autoclick_key_display(self.auto_clicker_key)
-        if self.auto_clicker_thread:
-            self._stop_auto_clicker()
-            self._start_auto_clicker()
+        self.settings.setValue(c["key_setting"], c["key"])
+        if c["thread"]:
+            self._stop_clicker(slot)
+            self._start_clicker(slot)
         else:
-            self.hint_label.setText(f"연타1 키를 [{disp}]로 설정했습니다")
+            self.hint_label.setText(f"{c['label']} 키를 [{autoclick_key_display(c['key'])}]로 설정했습니다")
 
-    def _choose_autoclick_speed(self):
+    def _choose_clicker_speed(self, slot: int):
+        c = self.clickers[slot]
         val, ok = QInputDialog.getDouble(
-            self, "연타1 속도 설정", "초당 반복 횟수 (1.0 ~ 50.0)",
-            self.auto_clicker_speed, 1.0, 50.0, 1,
+            self, f"{c['label']} 속도 설정", "초당 반복 횟수 (1.0 ~ 50.0)",
+            c["speed"], 1.0, 50.0, 1,
         )
         if not ok:
             return
-        self.auto_clicker_speed = val
-        self.settings.setValue("auto_clicker_speed", self.auto_clicker_speed)
-        if self.auto_clicker_thread:
-            self.auto_clicker_thread.speed = max(0.1, val)
+        c["speed"] = val
+        self.settings.setValue(c["speed_setting"], val)
+        if c["thread"]:
+            c["thread"].speed = max(0.1, val)
         if val > 15:
             self.hint_label.setText(
-                f"연타1 속도를 {val:.1f}회/초로 설정 (너무 빠르면 오래 켜뒀을 때 "
+                f"{c['label']} 속도를 {val:.1f}회/초로 설정 (너무 빠르면 오래 켜뒀을 때 "
                 "게임이 입력을 무시하기 시작할 수 있어요, 10 이하 권장)"
             )
         else:
-            self.hint_label.setText(f"연타1 속도를 {val:.1f}회/초로 설정했습니다")
-
-    # --- 자동 클릭(연타2) - Ctrl+4로 켜고 끔 ---
-    def _toggle_auto_clicker2(self):
-        if not PYNPUT_OK:
-            self.hint_label.setText(f"pynput 라이브러리가 없습니다: {PYNPUT_IMPORT_ERROR}")
-            return
-        if self.auto_clicker2_thread:
-            self._stop_auto_clicker2()
-        else:
-            self._start_auto_clicker2()
-
-    def _start_auto_clicker2(self):
-        self.auto_clicker2_thread = AutoClickerThread(
-            key=self.auto_clicker2_key, speed=self.auto_clicker2_speed,
-            focus_check_enabled=self.autoclick_focus_only,
-            focus_keywords=self.autoclick_focus_keywords_str.split(';'),
-            background_mode=self.autoclick_background,
-        )
-        self.auto_clicker2_thread.error.connect(lambda e: self.hint_label.setText(e))
-        self.auto_clicker2_thread.start()
-        self.auto_clicker2_enabled = True
-        disp = autoclick_key_display(self.auto_clicker2_key)
-        self.autoclick2_dot.setStyleSheet("color: #4CAF50; font-size: 12px;")
-        self.autoclick2_dot.setToolTip(
-            f"자동 클릭(연타2): 켜짐 [{disp}, {self.auto_clicker2_speed:.1f}회/초] (Ctrl+4로 중지)"
-        )
-        self.hint_label.setText(
-            f"자동 클릭(연타2) 시작: [{disp}] {self.auto_clicker2_speed:.1f}회/초 (Ctrl+4로 중지)"
-        )
-
-    def _stop_auto_clicker2(self):
-        if self.auto_clicker2_thread:
-            self.auto_clicker2_thread.stop()
-            self.auto_clicker2_thread.wait(1000)
-            self.auto_clicker2_thread = None
-        self.auto_clicker2_enabled = False
-        self.autoclick2_dot.setStyleSheet("color: #888; font-size: 12px;")
-        self.autoclick2_dot.setToolTip("자동 클릭(연타2): 꺼짐 (Ctrl+4로 시작)")
-        self.hint_label.setText("자동 클릭(연타2) 중지 (Ctrl+4로 다시 시작)")
-
-    def _choose_autoclick2_key(self):
-        current = 'space' if self.auto_clicker2_key == ' ' else self.auto_clicker2_key
-        text, ok = QInputDialog.getText(
-            self, "연타2 키 설정",
-            "누를 키 입력 (예: h, space, enter, tab, shift, ctrl, alt, esc)",
-            text=current,
-        )
-        if not ok or not text.strip():
-            return
-        key = text.strip().lower()
-        special_names = {'space', 'enter', 'shift', 'ctrl', 'alt', 'tab', 'esc'}
-        if key == 'space':
-            self.auto_clicker2_key = ' '
-        elif key in special_names:
-            self.auto_clicker2_key = key
-        elif len(key) == 1:
-            self.auto_clicker2_key = key
-        else:
-            self.hint_label.setText(
-                "키는 한 글자거나 space/enter/tab/shift/ctrl/alt/esc 중 하나여야 합니다"
-            )
-            return
-        self.settings.setValue("auto_clicker2_key", self.auto_clicker2_key)
-        disp = autoclick_key_display(self.auto_clicker2_key)
-        if self.auto_clicker2_thread:
-            self._stop_auto_clicker2()
-            self._start_auto_clicker2()
-        else:
-            self.hint_label.setText(f"연타2 키를 [{disp}]로 설정했습니다")
-
-    def _choose_autoclick2_speed(self):
-        val, ok = QInputDialog.getDouble(
-            self, "연타2 속도 설정", "초당 반복 횟수 (1.0 ~ 50.0)",
-            self.auto_clicker2_speed, 1.0, 50.0, 1,
-        )
-        if not ok:
-            return
-        self.auto_clicker2_speed = val
-        self.settings.setValue("auto_clicker2_speed", self.auto_clicker2_speed)
-        if self.auto_clicker2_thread:
-            self.auto_clicker2_thread.speed = max(0.1, val)
-        if val > 15:
-            self.hint_label.setText(
-                f"연타2 속도를 {val:.1f}회/초로 설정 (너무 빠르면 오래 켜뒀을 때 "
-                "게임이 입력을 무시하기 시작할 수 있어요, 10 이하 권장)"
-            )
-        else:
-            self.hint_label.setText(f"연타2 속도를 {val:.1f}회/초로 설정했습니다")
+            self.hint_label.setText(f"{c['label']} 속도를 {val:.1f}회/초로 설정했습니다")
 
     # --- 연타1/연타2 공통: 포커스(활성 창) 체크 ---
     def _toggle_autoclick_focus_only(self):
         self.autoclick_focus_only = not self.autoclick_focus_only
         self.settings.setValue("autoclick_focus_only", self.autoclick_focus_only)
-        if self.auto_clicker_thread:
-            self.auto_clicker_thread.focus_check_enabled = self.autoclick_focus_only and FOCUS_CHECK_OK
-        if self.auto_clicker2_thread:
-            self.auto_clicker2_thread.focus_check_enabled = self.autoclick_focus_only and FOCUS_CHECK_OK
+        for c in self.clickers.values():
+            if c["thread"]:
+                c["thread"].focus_check_enabled = self.autoclick_focus_only and FOCUS_CHECK_OK
         if self.autoclick_focus_only:
             self.hint_label.setText("연타: WoW 창이 활성화됐을 때만 작동하도록 설정했습니다")
         else:
@@ -3883,9 +4057,9 @@ class ChatOverlayWidget(QWidget):
     def _toggle_autoclick_background(self):
         self.autoclick_background = not self.autoclick_background
         self.settings.setValue("autoclick_background", self.autoclick_background)
-        for th in (self.auto_clicker_thread, self.auto_clicker2_thread):
-            if th:
-                th.background_mode = self.autoclick_background
+        for c in self.clickers.values():
+            if c["thread"]:
+                c["thread"].background_mode = self.autoclick_background
         if self.autoclick_background:
             hwnd = find_wow_game_hwnd(self.autoclick_focus_keywords_str.split(';'))
             if hwnd:
@@ -3913,10 +4087,9 @@ class ChatOverlayWidget(QWidget):
         self.autoclick_focus_keywords_str = text.strip()
         self.settings.setValue("autoclick_focus_keywords", self.autoclick_focus_keywords_str)
         keywords = self.autoclick_focus_keywords_str.split(';')
-        if self.auto_clicker_thread:
-            self.auto_clicker_thread.focus_keywords = keywords
-        if self.auto_clicker2_thread:
-            self.auto_clicker2_thread.focus_keywords = keywords
+        for c in self.clickers.values():
+            if c["thread"]:
+                c["thread"].focus_keywords = keywords
         self.hint_label.setText(f"포커스 체크 창 이름을 [{self.autoclick_focus_keywords_str}]로 설정했습니다")
 
     MAX_CONTINUATION_LINES = 6  # 한 메시지에 이어붙일 수 있는 줄바꿈 줄 수 상한(안전장치)
@@ -4029,6 +4202,8 @@ class ChatOverlayWidget(QWidget):
         return False
 
     def _mark_seen(self, key: str):
+        if key in self._seen_keys:
+            return  # 이미 있는 줄을 또 넣으면 deque가 중복으로 차서 비교 대상만 늘고 정작 오래된 줄이 밀려남
         self._seen_keys.add(key)
         self._seen_order.append(key)
         while len(self._seen_order) > self.MAX_SEEN:
@@ -4189,50 +4364,41 @@ class ChatOverlayWidget(QWidget):
 
     def moveEvent(self, event):
         super().moveEvent(event)
-        self._save_geometry()
+        self._geom_timer.start()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self._save_geometry()
+        self._geom_timer.start()
 
     def closeEvent(self, event):
+        self._geom_timer.stop()
         self._save_geometry()
         self._stop_watch()
         for w in self.region_border_widgets:
             w.close()
         self.region_border_widgets = []
-        if self.m4_repeater_thread:
-            self.m4_repeater_thread.stop()
-            self.m4_repeater_thread.wait(1000)
-            self.m4_repeater_thread = None
-        if self.m5_repeater_thread:
-            self.m5_repeater_thread.stop()
-            self.m5_repeater_thread.wait(1000)
-            self.m5_repeater_thread = None
-        if self.hotkey_thread:
-            self.hotkey_thread.stop()
-            self.hotkey_thread.wait(1000)
-            self.hotkey_thread = None
-        if self.auto_clicker_thread:
-            self.auto_clicker_thread.stop()
-            self.auto_clicker_thread.wait(1000)
-            self.auto_clicker_thread = None
-        if self.auto_clicker_hotkey_thread:
-            self.auto_clicker_hotkey_thread.stop()
-            self.auto_clicker_hotkey_thread.wait(1000)
-            self.auto_clicker_hotkey_thread = None
-        if self.auto_clicker2_thread:
-            self.auto_clicker2_thread.stop()
-            self.auto_clicker2_thread.wait(1000)
-            self.auto_clicker2_thread = None
-        if self.auto_clicker2_hotkey_thread:
-            self.auto_clicker2_hotkey_thread.stop()
-            self.auto_clicker2_hotkey_thread.wait(1000)
-            self.auto_clicker2_hotkey_thread = None
+        for th in list(self.repeater_threads.values()):
+            self._stop_thread(th)
+        self.repeater_threads = {}
+        for c in self.clickers.values():
+            self._stop_thread(c["thread"])
+            c["thread"] = None
+        self._stop_thread(self.hotkey_thread)
+        self.hotkey_thread = None
+        if self._update_thread:
+            self._update_thread.wait(1500)
         event.accept()
 
 
 def main():
+    # 받아둔 업데이트가 있으면 (UI 뜨기 전에) 교체하고 새 버전으로 다시 실행
+    if apply_pending_update():
+        restart_app()
+        return
+    try:
+        archive_current_version()  # 현재 버전을 versions/ 에 보관 (롤백용, 없을 때만 1회 복사)
+    except Exception:
+        pass
     app = QApplication(sys.argv)
     widget = ChatOverlayWidget()
     widget.show()
