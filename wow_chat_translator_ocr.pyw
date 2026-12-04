@@ -381,13 +381,15 @@ def get_settings() -> QSettings:
 #  - 새 버전을 올릴 때: 이 파일의 APP_VERSION 만 올려서 GitHub main 에 푸시.
 #  - 실행 후 8초 뒤 백그라운드에서 GitHub 파일을 1회 확인(ETag → 바뀐 게 없으면 304, 본문 0바이트).
 #    새 버전이면 받아서 검증만 해두고, "다음 실행 때" 교체 (게임 중에 갑자기 바뀌지 않음).
-#  - 교체 직전의 현재 버전은 versions/ 폴더에 자동 보관 → 우클릭 메뉴에서 되돌리기.
+#  - 버전별 파일은 GitHub 저장소의 versions/ 폴더에 둠 (wow_chat_translator_ocr_v1.0.0.pyw 형식).
+#    우클릭 메뉴에서 그 목록을 받아 원하는 버전으로 되돌릴 수 있음 (PC에는 따로 보관하지 않음).
 # ------------------------------------------------------------------
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 UPDATE_RAW_URL = ("https://raw.githubusercontent.com/tunup001-bot/wow-chat-translator/"
                   "main/wow_chat_translator_ocr.pyw")
 SELF_PATH = os.path.abspath(__file__)
-VERSIONS_DIR = os.path.join(os.path.dirname(SELF_PATH), "versions")
+VERSIONS_API_URL = ("https://api.github.com/repos/tunup001-bot/wow-chat-translator/"
+                    "contents/versions")
 PENDING_UPDATE_PATH = os.path.join(SETTINGS_DIR, "update_pending.pyw")
 VERSION_FILE_PREFIX = "wow_chat_translator_ocr_v"
 _VERSION_RE = re.compile(r'^APP_VERSION\s*=\s*["\']([0-9][0-9A-Za-z.\-]*)["\']', re.M)
@@ -413,37 +415,63 @@ def validate_update_source(text: str):
         return None
 
 
-def _version_file_path(ver: str) -> str:
-    return os.path.join(VERSIONS_DIR, f"{VERSION_FILE_PREFIX}{ver}.pyw")
-
-
-def archive_current_version():
-    """지금 실행 중인 파일을 versions/ 에 보관 (이미 있으면 그대로 둠)."""
-    os.makedirs(VERSIONS_DIR, exist_ok=True)
-    dest = _version_file_path(APP_VERSION)
-    if not os.path.exists(dest):
-        shutil.copy2(SELF_PATH, dest)
-
-
-def list_local_versions():
-    """[(버전, 경로)] 최신순. 현재 실행 중인 버전은 제외."""
-    out = []
-    try:
-        for name in os.listdir(VERSIONS_DIR):
-            if name.startswith(VERSION_FILE_PREFIX) and name.endswith(".pyw"):
-                ver = name[len(VERSION_FILE_PREFIX):-4]
-                if ver and ver != APP_VERSION:
-                    out.append((ver, os.path.join(VERSIONS_DIR, name)))
-    except OSError:
-        pass
-    out.sort(key=lambda t: version_key(t[0]), reverse=True)
-    return out
-
-
 def install_file_over_self(src_path: str):
     tmp = SELF_PATH + ".new"
     shutil.copyfile(src_path, tmp)
     os.replace(tmp, SELF_PATH)  # 같은 폴더 내 원자적 교체
+
+
+def install_text_over_self(text: str):
+    tmp = SELF_PATH + ".new"
+    with open(tmp, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
+    os.replace(tmp, SELF_PATH)
+
+
+_HTTP_HEADERS = {"User-Agent": "wow-chat-translator-updater"}
+
+
+def fetch_remote_versions():
+    """GitHub 저장소 versions/ 폴더의 [(버전, 다운로드URL)] 최신순."""
+    resp = requests.get(VERSIONS_API_URL, headers=dict(_HTTP_HEADERS, Accept="application/vnd.github+json"),
+                        timeout=10)
+    if resp.status_code == 404:
+        return []
+    resp.raise_for_status()
+    out = []
+    for item in resp.json():
+        name = item.get("name", "")
+        if (item.get("type") == "file" and name.startswith(VERSION_FILE_PREFIX)
+                and name.endswith(".pyw") and item.get("download_url")):
+            out.append((name[len(VERSION_FILE_PREFIX):-4], item["download_url"]))
+    out.sort(key=lambda t: version_key(t[0]), reverse=True)
+    return out
+
+
+def download_version_source(url: str) -> str:
+    """되돌릴 버전 소스 다운로드 + 검증 (옛 버전은 APP_VERSION 이 없을 수 있어 버전 표기는 요구하지 않음)."""
+    resp = requests.get(url, headers=_HTTP_HEADERS, timeout=20)
+    resp.raise_for_status()
+    text = resp.content.decode("utf-8-sig")
+    if len(text) < 50000 or "class ChatOverlayWidget" not in text:
+        raise ValueError("받은 파일 검증 실패")
+    compile(text, "rollback", "exec")
+    return text
+
+
+class BackgroundCall(QThread):
+    """함수를 백그라운드에서 한 번 실행하고 done(결과, 오류문자열) 로 알림."""
+    done = Signal(object, str)
+
+    def __init__(self, fn):
+        super().__init__()
+        self._fn = fn
+
+    def run(self):
+        try:
+            self.done.emit(self._fn(), "")
+        except Exception as e:
+            self.done.emit(None, str(e)[:80])
 
 
 def read_pending_version():
@@ -458,7 +486,7 @@ def read_pending_version():
 
 
 def apply_pending_update(force: bool = False) -> bool:
-    """받아둔 업데이트가 있으면 현재 버전을 보관한 뒤 교체. 교체했으면 True."""
+    """받아둔 업데이트가 있으면 교체. 교체했으면 True."""
     if not os.path.isfile(PENDING_UPDATE_PATH):
         return False
     if not force and not get_settings().value("auto_update_enabled", True, bool):
@@ -466,7 +494,6 @@ def apply_pending_update(force: bool = False) -> bool:
     applied = False
     try:
         if read_pending_version():
-            archive_current_version()
             install_file_over_self(PENDING_UPDATE_PATH)
             applied = True
     except Exception:
@@ -958,6 +985,207 @@ class RegionSelectOverlay(QWidget):
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Escape:
             self.close()
+
+
+class RegionEditOverlay(QWidget):
+    """등록된 OCR 영역들을 화면 위에서 직접 수정하는 오버레이.
+      - 영역 안쪽 드래그: 이동 / 모서리·변 드래그: 크기 조정
+      - 빈 곳 드래그: 새 영역 추가 / 우클릭 또는 Delete: 삭제
+      - Enter: 적용 / Esc: 취소(변경 없음)
+    finished(list|None): 수정된 영역 dict 리스트, 취소면 None."""
+    finished = Signal(object)
+    MIN = 20
+    HANDLE = 8
+
+    _CURSORS = {
+        "tl": Qt.SizeFDiagCursor, "br": Qt.SizeFDiagCursor,
+        "tr": Qt.SizeBDiagCursor, "bl": Qt.SizeBDiagCursor,
+        "t": Qt.SizeVerCursor, "b": Qt.SizeVerCursor,
+        "l": Qt.SizeHorCursor, "r": Qt.SizeHorCursor,
+        "move": Qt.SizeAllCursor,
+    }
+
+    def __init__(self, regions):
+        super().__init__()
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setCursor(Qt.CrossCursor)
+
+        virtual_geo = QRect()
+        for screen in QApplication.screens():
+            virtual_geo = virtual_geo.united(screen.geometry())
+        self.setGeometry(virtual_geo)
+        self._origin = virtual_geo.topLeft()
+
+        self._rects = [QRect(r["left"] - self._origin.x(), r["top"] - self._origin.y(),
+                             r["width"], r["height"]) for r in regions]
+        self._sel = 0 if self._rects else -1
+        self._mode = None
+        self._start = None
+        self._orig = None
+        self._new_rect = None
+        self._done = False
+
+    # ---- 히트 테스트 ----
+    def _hit(self, rect, p):
+        m = self.HANDLE
+        if not rect.adjusted(-m, -m, m, m).contains(p):
+            return None
+        l = abs(p.x() - rect.left()) <= m
+        r = abs(p.x() - rect.right()) <= m
+        t = abs(p.y() - rect.top()) <= m
+        b = abs(p.y() - rect.bottom()) <= m
+        if t and l: return "tl"
+        if t and r: return "tr"
+        if b and l: return "bl"
+        if b and r: return "br"
+        if t: return "t"
+        if b: return "b"
+        if l: return "l"
+        if r: return "r"
+        return "move" if rect.contains(p) else None
+
+    def _pick(self, p):
+        order = list(range(len(self._rects)))[::-1]
+        if self._sel in order:  # 선택된 영역을 가장 먼저 검사 (겹쳐 있어도 선택 영역 조작 가능)
+            order.remove(self._sel)
+            order.insert(0, self._sel)
+        for i in order:
+            mode = self._hit(self._rects[i], p)
+            if mode:
+                return i, mode
+        return -1, None
+
+    # ---- 마우스 ----
+    def mousePressEvent(self, event):
+        p = event.position().toPoint()
+        if event.button() == Qt.RightButton:
+            i, _ = self._pick(p)
+            if i >= 0:
+                self._delete(i)
+            return
+        if event.button() != Qt.LeftButton:
+            return
+        i, mode = self._pick(p)
+        self._start = p
+        if i >= 0:
+            self._sel = i
+            self._mode = mode
+            self._orig = QRect(self._rects[i])
+        else:
+            self._mode = "new"
+            self._new_rect = QRect(p, p)
+        self.update()
+
+    def mouseMoveEvent(self, event):
+        p = event.position().toPoint()
+        if self._mode is None:
+            _, mode = self._pick(p)
+            self.setCursor(self._CURSORS.get(mode, Qt.CrossCursor))
+            return
+        dx, dy = p.x() - self._start.x(), p.y() - self._start.y()
+        if self._mode == "new":
+            self._new_rect = QRect(self._start, p).normalized()
+        elif self._mode == "move":
+            r = QRect(self._orig)
+            x = max(0, min(r.x() + dx, self.width() - r.width()))
+            y = max(0, min(r.y() + dy, self.height() - r.height()))
+            r.moveTo(x, y)
+            self._rects[self._sel] = r
+        else:
+            o = self._orig
+            x1, y1, x2, y2 = o.x(), o.y(), o.x() + o.width(), o.y() + o.height()
+            if "l" in self._mode: x1 = min(o.x() + dx, x2 - self.MIN)
+            if "r" in self._mode: x2 = max(o.x() + o.width() + dx, x1 + self.MIN)
+            if "t" in self._mode: y1 = min(o.y() + dy, y2 - self.MIN)
+            if "b" in self._mode: y2 = max(o.y() + o.height() + dy, y1 + self.MIN)
+            x1, y1 = max(0, x1), max(0, y1)
+            x2, y2 = min(self.width(), x2), min(self.height(), y2)
+            self._rects[self._sel] = QRect(x1, y1, x2 - x1, y2 - y1)
+        self.update()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() != Qt.LeftButton:
+            return
+        if self._mode == "new" and self._new_rect is not None:
+            r = self._new_rect
+            if r.width() >= self.MIN and r.height() >= self.MIN:
+                self._rects.append(r)
+                self._sel = len(self._rects) - 1
+        self._mode = None
+        self._new_rect = None
+        self.update()
+
+    def _delete(self, i):
+        del self._rects[i]
+        self._sel = min(self._sel, len(self._rects) - 1) if self._rects else -1
+        self.update()
+
+    # ---- 키보드 ----
+    def keyPressEvent(self, event):
+        key = event.key()
+        if key == Qt.Key_Escape:
+            self._finish(None)
+        elif key in (Qt.Key_Return, Qt.Key_Enter):
+            self._finish([{"left": r.x() + self._origin.x(), "top": r.y() + self._origin.y(),
+                           "width": r.width(), "height": r.height()} for r in self._rects])
+        elif key in (Qt.Key_Delete, Qt.Key_Backspace) and self._sel >= 0:
+            self._delete(self._sel)
+
+    def _finish(self, payload):
+        if self._done:
+            return
+        self._done = True
+        self.finished.emit(payload)
+        self.close()
+
+    def closeEvent(self, event):
+        if not self._done:  # 다른 경로로 닫혀도 감시 재개 등 후처리가 되도록 취소로 통지
+            self._done = True
+            self.finished.emit(None)
+        event.accept()
+
+    # ---- 그리기 ----
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(0, 0, 0, 90))
+        for i, r in enumerate(self._rects):
+            sel = (i == self._sel)
+            color = QColor("#4CAF50") if sel else QColor("#FFC107")
+            painter.setPen(QPen(color, 2))
+            painter.setBrush(QColor(color.red(), color.green(), color.blue(), 50 if sel else 30))
+            painter.drawRect(r)
+            tag = f"OCR {i + 1}  {r.width()}x{r.height()}"
+            tag_w = painter.fontMetrics().horizontalAdvance(tag) + 10
+            painter.setPen(QPen(QColor("#000000")))
+            painter.setBrush(color)
+            painter.drawRect(r.x(), r.y() - 17 if r.y() >= 17 else r.y(), tag_w, 16)
+            painter.drawText(r.x() + 5, (r.y() - 5) if r.y() >= 17 else (r.y() + 12), tag)
+            if sel:
+                painter.setBrush(QColor("#FFFFFF"))
+                painter.setPen(QPen(QColor("#4CAF50"), 1))
+                hs = 4
+                for cx, cy in ((r.left(), r.top()), (r.center().x(), r.top()), (r.right(), r.top()),
+                               (r.left(), r.center().y()), (r.right(), r.center().y()),
+                               (r.left(), r.bottom()), (r.center().x(), r.bottom()), (r.right(), r.bottom())):
+                    painter.drawRect(cx - hs, cy - hs, hs * 2, hs * 2)
+        if self._new_rect is not None:
+            painter.setPen(QPen(QColor("#2196F3"), 2))
+            painter.setBrush(QColor(33, 150, 243, 40))
+            painter.drawRect(self._new_rect)
+        # 안내문 (주 모니터 위쪽 가운데)
+        text = ("영역 수정:  안쪽 드래그=이동  |  모서리/변 드래그=크기  |  빈 곳 드래그=새 영역  |  "
+                "우클릭/Delete=삭제  |  Enter=적용  |  Esc=취소")
+        screen = QApplication.primaryScreen().geometry().translated(-self._origin)
+        tw = painter.fontMetrics().horizontalAdvance(text) + 24
+        box = QRect(screen.center().x() - tw // 2, screen.top() + 12, tw, 28)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 200))
+        painter.drawRoundedRect(box, 6, 6)
+        painter.setPen(QPen(QColor("#FFFFFF")))
+        painter.drawText(box, Qt.AlignCenter, text)
 
 
 class RegionBorderOverlay(QWidget):
@@ -2730,6 +2958,7 @@ class ChatOverlayWidget(QWidget):
 
         self.auto_update_enabled = self.settings.value("auto_update_enabled", True, bool)
         self._update_thread = None
+        self._bg_thread = None
         self._pending_version = read_pending_version()
         self._build_ui()
         self._restore_geometry()
@@ -2802,16 +3031,49 @@ class ChatOverlayWidget(QWidget):
         else:
             self.hint_label.setText("업데이트 적용 실패 - 받아둔 파일이 유효하지 않습니다")
 
-    def _rollback_to(self, ver: str, path: str):
+    def _rollback_from_github(self):
+        if self._bg_thread and self._bg_thread.isRunning():
+            return
+        self.hint_label.setText("GitHub에서 버전 목록 불러오는 중...")
+        th = BackgroundCall(fetch_remote_versions)
+        th.done.connect(self._on_versions_listed)
+        self._bg_thread = th
+        th.start()
+
+    def _on_versions_listed(self, versions, err: str):
+        if err:
+            self.hint_label.setText(f"버전 목록 실패: {err}")
+            return
+        versions = [(v, u) for v, u in (versions or []) if v != APP_VERSION]
+        if not versions:
+            self.hint_label.setText("GitHub versions 폴더에 되돌릴 버전이 없습니다")
+            return
+        self.hint_label.setText("")
+        labels = [f"v{v}" for v, _ in versions]
+        label, ok = QInputDialog.getItem(
+            self, "이전 버전으로 되돌리기", f"되돌릴 버전 선택 (현재 v{APP_VERSION})", labels, 0, False
+        )
+        if not ok:
+            return
+        ver, url = versions[labels.index(label)]
         r = QMessageBox.question(
             self, "이전 버전으로 되돌리기",
-            f"v{ver} 으로 되돌리고 재시작할까요?\n(현재 v{APP_VERSION}은 versions 폴더에 보관됩니다)",
+            f"v{ver} 으로 되돌리고 재시작할까요?\n(되돌린 뒤에는 자동 업데이트가 꺼집니다)",
         )
         if r != QMessageBox.Yes:
             return
+        self.hint_label.setText(f"v{ver} 다운로드 중...")
+        th = BackgroundCall(lambda u=url: download_version_source(u))
+        th.done.connect(lambda text, e, v=ver: self._on_version_downloaded(text, e, v))
+        self._bg_thread = th
+        th.start()
+
+    def _on_version_downloaded(self, text, err: str, ver: str):
+        if err or not text:
+            self.hint_label.setText(f"되돌리기 실패: {err or '빈 파일'}")
+            return
         try:
-            archive_current_version()
-            install_file_over_self(path)
+            install_text_over_self(text)
         except Exception as e:
             self.hint_label.setText(f"되돌리기 실패: {str(e)[:50]}")
             return
@@ -2823,11 +3085,6 @@ class ChatOverlayWidget(QWidget):
         except OSError:
             pass
         self._restart_app()
-
-    def _open_versions_dir(self):
-        os.makedirs(VERSIONS_DIR, exist_ok=True)
-        if sys.platform == "win32":
-            os.startfile(VERSIONS_DIR)
 
     def _show_hint(self, msg: str):
         self.hint_label.setText(msg)
@@ -3360,6 +3617,11 @@ class ChatOverlayWidget(QWidget):
         region_action.triggered.connect(self._choose_region)
         region_menu.addAction(region_action)
 
+        edit_region_action = QAction("영역 편집 (이동/크기 조정/삭제)...", self)
+        edit_region_action.triggered.connect(self._edit_regions)
+        edit_region_action.setEnabled(bool(self.regions))
+        region_menu.addAction(edit_region_action)
+
         clear_region_action = QAction("영역 전체 초기화", self)
         clear_region_action.triggered.connect(self._on_clear_regions_clicked)
         clear_region_action.setEnabled(bool(self.regions))
@@ -3466,22 +3728,9 @@ class ChatOverlayWidget(QWidget):
             apply_action.triggered.connect(self._apply_pending_now)
             ver_menu.addAction(apply_action)
 
-        rollback_menu = ver_menu.addMenu("이전 버전으로 되돌리기")
-        local_versions = list_local_versions()
-        if local_versions:
-            for _ver, _path in local_versions:
-                a = QAction(f"v{_ver}", self)
-                a.triggered.connect(lambda checked=False, v=_ver, p=_path: self._rollback_to(v, p))
-                rollback_menu.addAction(a)
-        else:
-            none_action = QAction("보관된 이전 버전 없음", self)
-            none_action.setEnabled(False)
-            rollback_menu.addAction(none_action)
-
-        folder_action = QAction("버전 폴더 열기", self)
-        folder_action.setEnabled(sys.platform == "win32")
-        folder_action.triggered.connect(self._open_versions_dir)
-        ver_menu.addAction(folder_action)
+        rollback_action = QAction("이전 버전으로 되돌리기 (GitHub 목록)...", self)
+        rollback_action.triggered.connect(lambda checked=False: self._rollback_from_github())
+        ver_menu.addAction(rollback_action)
 
         # --- 자동 클릭 ---
         autoclick_root_menu = menu.addMenu("자동 클릭")
@@ -3670,6 +3919,30 @@ class ChatOverlayWidget(QWidget):
 
     def _on_region_added(self, rect: QRect):
         self._add_region(rect)
+        self._refresh_hint()
+        if getattr(self, "_region_was_watching", False):
+            self._start_watch()
+
+    def _edit_regions(self):
+        if not self.regions:
+            return
+        was_watching = self.watching
+        if was_watching:
+            self._stop_watch()
+        self._region_was_watching = was_watching
+        for w in self.region_border_widgets:  # 편집 화면과 겹쳐 보이지 않게 잠시 숨김
+            w.hide()
+        self._region_overlay = RegionEditOverlay(self.regions)
+        self._region_overlay.finished.connect(self._on_regions_edited)
+        self._region_overlay.show()
+        self._region_overlay.activateWindow()
+        self._region_overlay.setFocus()
+
+    def _on_regions_edited(self, regions):
+        if regions is not None:
+            self.regions = regions
+            self._save_regions()
+        self._refresh_region_borders()
         self._refresh_hint()
         if getattr(self, "_region_was_watching", False):
             self._start_watch()
@@ -4385,8 +4658,9 @@ class ChatOverlayWidget(QWidget):
             c["thread"] = None
         self._stop_thread(self.hotkey_thread)
         self.hotkey_thread = None
-        if self._update_thread:
-            self._update_thread.wait(1500)
+        for th in (self._update_thread, self._bg_thread):
+            if th:
+                th.wait(1500)
         event.accept()
 
 
@@ -4395,10 +4669,6 @@ def main():
     if apply_pending_update():
         restart_app()
         return
-    try:
-        archive_current_version()  # 현재 버전을 versions/ 에 보관 (롤백용, 없을 때만 1회 복사)
-    except Exception:
-        pass
     app = QApplication(sys.argv)
     widget = ChatOverlayWidget()
     widget.show()
