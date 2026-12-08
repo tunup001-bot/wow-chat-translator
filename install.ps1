@@ -117,6 +117,8 @@ $test = 'import PySide6, pytesseract, PIL, numpy, mss, pynput, win32gui, request
 
 # ---- 6. download the program itself ----
 $appDir = Join-Path ([Environment]::GetFolderPath('Desktop')) 'WoWChatTranslator'
+$ans = Read-Host "Program folder (Enter = $appDir)"
+if ($ans -and $ans.Trim()) { $appDir = $ans.Trim().Trim('"') }
 $appFile = Join-Path $appDir 'wow_chat_translator_ocr.pyw'
 New-Item -ItemType Directory -Force -Path $appDir | Out-Null
 if (Test-Path $appFile) {
