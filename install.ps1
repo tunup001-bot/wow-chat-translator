@@ -100,7 +100,7 @@ Say 'Installing Python packages (takes a few minutes) ...'
 & $py -m pip install --upgrade pip
 $pkgs = @(
     'PySide6', 'pytesseract', 'pillow', 'numpy', 'mss',
-    'pynput', 'pywin32', 'requests', 'opencv-python', 'deep-translator'
+    'pynput', 'pywin32', 'requests', 'opencv-python', 'deep-translator', 'langdetect'
 )
 foreach ($p in $pkgs) {
     Say "pip install $p"
@@ -112,7 +112,7 @@ foreach ($p in $pkgs) {
 Write-Host ''
 Say 'Verifying ...'
 & $tessExe --list-langs
-$test = 'import PySide6, pytesseract, PIL, numpy, mss, pynput, win32gui, requests, cv2, deep_translator; print("ALL IMPORTS OK")'
+$test = 'import PySide6, pytesseract, PIL, numpy, mss, pynput, win32gui, requests, cv2, deep_translator, langdetect; print("ALL IMPORTS OK")'
 & $py -c $test
 
 # ---- 6. download the program itself ----
