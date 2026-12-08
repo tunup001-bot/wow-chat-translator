@@ -1,5 +1,14 @@
-# WoW Chat Translator installer (Python + Tesseract OCR + packages)
+# WoW Chat Translator installer (Python 3.12 + Tesseract OCR + packages)
 # Run via install.bat (auto admin). ASCII only on purpose (PowerShell 5.1 encoding).
+#
+# Changes vs. the old installer:
+#  - Prefers Python 3.10-3.13 (3.12 is installed if none is found). Python 3.14 is ignored
+#    because Qt (PySide6) can fail there with "DLL load failed while importing QtWidgets".
+#  - Installs the Visual C++ runtime that Qt needs.
+#  - Removes any old/mismatched PySide6 + shiboken6 and installs them fresh.
+#  - Verifies every module one by one (including PySide6.QtWidgets) and retries PySide6 once.
+#  - Creates a desktop shortcut that always starts the program with the same Python the
+#    packages were installed into (no more wrong .pyw file association).
 
 $ErrorActionPreference = 'Continue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -27,18 +36,42 @@ if (-not $admin) {
 
 $hasWinget = [bool](Get-Command winget -ErrorAction SilentlyContinue)
 
-# ---- 1. Python ----
+# ---- 1. Python (3.10 - 3.13 only, 3.12 preferred) ----
+# Returns the full path of a usable python.exe, or $null.
+function Test-Py([string]$exe, [string[]]$pre = @()) {
+    try {
+        $code = 'import sys;print(sys.executable);print(sys.version_info[0]*100+sys.version_info[1])'
+        $out = & $exe @pre -c $code 2>$null
+        if ($LASTEXITCODE -ne 0 -or -not $out) { return $null }
+        $lines = @($out)
+        if ($lines.Count -lt 2) { return $null }
+        $path = ([string]$lines[$lines.Count - 2]).Trim()
+        $ver = [int](([string]$lines[$lines.Count - 1]).Trim())
+        if ($path -match 'WindowsApps') { return $null }
+        if ($ver -ge 310 -and $ver -le 313) { return $path }
+    } catch {}
+    return $null
+}
+
 function Find-Python {
     Refresh-Path
-    foreach ($c in @('py -3', 'python')) {
-        try {
-            $parts = $c.Split(' ')
-            $exe = $parts[0]
-            $args2 = @($parts | Select-Object -Skip 1) + @('-c', 'import sys;print(sys.executable)')
-            $out = & $exe @args2 2>$null
-            if ($LASTEXITCODE -eq 0 -and $out -and ($out -notmatch 'WindowsApps')) { return ($out | Select-Object -Last 1).Trim() }
-        } catch {}
+    $env:PYTHON_MANAGER_AUTOMATIC_INSTALL = '0'   # do not let the py launcher pop up its own installer
+    $dirs = @('Python312', 'Python313', 'Python311', 'Python310')
+    foreach ($d in $dirs) {
+        foreach ($base in @('C:\Program Files', (Join-Path $env:LOCALAPPDATA 'Programs\Python'))) {
+            $p = Join-Path $base "$d\python.exe"
+            if (Test-Path $p) {
+                $r = Test-Py $p
+                if ($r) { return $r }
+            }
+        }
     }
+    foreach ($v in @('3.12', '3.13', '3.11', '3.10')) {
+        $r = Test-Py 'py' @("-$v")
+        if ($r) { return $r }
+    }
+    $r = Test-Py 'python'
+    if ($r) { return $r }
     return $null
 }
 
@@ -48,16 +81,20 @@ if (-not $py) {
         Say 'winget not found. Install Python 3.12 manually: https://www.python.org/downloads/ (check "Add to PATH"), then run again.' 'Red'
         Read-Host 'Press Enter to exit'; exit 1
     }
-    Say 'Installing Python 3.12 ...'
+    Say 'No compatible Python (3.10-3.13) found. Installing Python 3.12 (your other Python stays untouched) ...'
     winget install -e --id Python.Python.3.12 --scope machine --silent --accept-package-agreements --accept-source-agreements
     $py = Find-Python
-    if (-not $py) {
-        $cand = Get-ChildItem 'C:\Program Files\Python312\python.exe' -ErrorAction SilentlyContinue
-        if ($cand) { $py = $cand.FullName }
-    }
 }
 if (-not $py) { Say 'Python install failed.' 'Red'; Read-Host 'Press Enter to exit'; exit 1 }
 Say "Python: $py" 'Green'
+
+# ---- 1b. Visual C++ runtime (needed by Qt) ----
+if ($hasWinget) {
+    Say 'Making sure the Visual C++ runtime is installed ...'
+    winget install -e --id Microsoft.VCRedist.2015+.x64 --silent --accept-package-agreements --accept-source-agreements | Out-Null
+} else {
+    Say 'winget not found: skipping Visual C++ runtime check.' 'Yellow'
+}
 
 # ---- 2. Tesseract OCR ----
 $tessDir = 'C:\Program Files\Tesseract-OCR'
@@ -98,8 +135,15 @@ foreach ($l in $langs) {
 # ---- 4. pip packages ----
 Say 'Installing Python packages (takes a few minutes) ...'
 & $py -m pip install --upgrade pip
+
+# Qt: remove any old / mismatched pieces first, then install fresh
+Say 'Clean reinstall of PySide6 (removes old/mismatched Qt pieces) ...'
+& $py -m pip uninstall -y PySide6 PySide6-Essentials PySide6-Addons shiboken6 2>$null | Out-Null
+& $py -m pip install --upgrade PySide6
+if ($LASTEXITCODE -ne 0) { Say 'FAILED: PySide6' 'Yellow' }
+
 $pkgs = @(
-    'PySide6', 'pytesseract', 'pillow', 'numpy', 'mss',
+    'pytesseract', 'pillow', 'numpy', 'mss',
     'pynput', 'pywin32', 'requests', 'opencv-python', 'deep-translator', 'langdetect'
 )
 foreach ($p in $pkgs) {
@@ -108,12 +152,34 @@ foreach ($p in $pkgs) {
     if ($LASTEXITCODE -ne 0) { Say "FAILED: $p" 'Yellow' }
 }
 
-# ---- 5. verify ----
+# ---- 5. verify (module by module) ----
 Write-Host ''
 Say 'Verifying ...'
 & $tessExe --list-langs
-$test = 'import PySide6, pytesseract, PIL, numpy, mss, pynput, win32gui, requests, cv2, deep_translator, langdetect; print("ALL IMPORTS OK")'
-& $py -c $test
+
+function Test-Modules {
+    $mods = @('PySide6.QtWidgets', 'pytesseract', 'PIL', 'numpy', 'mss', 'pynput', 'win32gui', 'requests', 'cv2', 'deep_translator', 'langdetect')
+    $bad = @()
+    foreach ($m in $mods) {
+        & $py -c "import $m" 2>$null
+        if ($LASTEXITCODE -ne 0) { $bad += $m }
+    }
+    return $bad
+}
+
+$bad = @(Test-Modules)
+if ($bad -contains 'PySide6.QtWidgets') {
+    Say 'PySide6 failed to load. Retrying a clean reinstall without cache ...' 'Yellow'
+    & $py -m pip uninstall -y PySide6 PySide6-Essentials PySide6-Addons shiboken6 2>$null | Out-Null
+    & $py -m pip install --no-cache-dir --force-reinstall PySide6
+    $bad = @(Test-Modules)
+}
+if ($bad.Count -eq 0) {
+    Say 'ALL IMPORTS OK' 'Green'
+} else {
+    Say ("Still failing: " + ($bad -join ', ')) 'Red'
+    Say 'Send this line (and the red text above) to the developer.' 'Yellow'
+}
 
 # ---- 6. download the program itself ----
 $appDir = Join-Path ([Environment]::GetFolderPath('Desktop')) 'WoWChatTranslator'
@@ -133,7 +199,24 @@ try {
     Say "Failed to download program: $($_.Exception.Message)" 'Red'
 }
 
+# ---- 7. desktop shortcut that uses the SAME Python the packages were installed into ----
+$pyw = Join-Path (Split-Path $py -Parent) 'pythonw.exe'
+if ((Test-Path $pyw) -and (Test-Path $appFile)) {
+    try {
+        $ws = New-Object -ComObject WScript.Shell
+        $lnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'WoW Chat Translator.lnk'
+        $s = $ws.CreateShortcut($lnk)
+        $s.TargetPath = $pyw
+        $s.Arguments = '"' + $appFile + '"'
+        $s.WorkingDirectory = $appDir
+        $s.Save()
+        Say 'Desktop shortcut created: WoW Chat Translator' 'Green'
+    } catch {
+        Say "Could not create shortcut: $($_.Exception.Message)" 'Yellow'
+    }
+}
+
 Write-Host ''
-Say "Done. Double-click: $appFile" 'Green'
+Say 'Done. Start the program with the desktop shortcut "WoW Chat Translator".' 'Green'
 Say 'Gemini API key is required: right-click menu > translation settings.' 'Green'
 Read-Host 'Press Enter to close'
