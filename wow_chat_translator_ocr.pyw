@@ -78,7 +78,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, QThread, QObject, Signal, QSettings, QPoint, QSize, QRect, QTimer
 from PySide6.QtGui import (
     QColor, QAction, QActionGroup, QPainter, QPen, QTextDocument,
-    QAbstractTextDocumentLayout, QFont, QFontDatabase,
+    QAbstractTextDocumentLayout, QFont, QFontDatabase, QRegion, QPainterPath,
 )
 
 from langdetect import detect_langs, DetectorFactory
@@ -159,6 +159,7 @@ if sys.platform == "win32":
         _INPUT_KEYBOARD = 1
         _KEYEVENTF_SCANCODE = 0x0008
         _KEYEVENTF_KEYUP = 0x0002
+        _KEYEVENTF_UNICODE = 0x0004
         _user32 = ctypes.windll.user32
 
         # 미국식 QWERTY 배열 기준 하드웨어 스캔코드(세트 1)
@@ -199,6 +200,22 @@ if sys.platform == "win32":
             up = _Input(_INPUT_KEYBOARD, up_ii)
             _user32.SendInput(1, ctypes.pointer(up), ctypes.sizeof(up))
             return True
+
+        def send_unicode_char(ch: str) -> bool:
+            """문자 하나를 '유니코드 문자 입력'(VK_PACKET)으로 보냄.
+            가상키/스캔코드 방식은 한/영 IME가 한글 모드면 영문자가 자모(ㅗㄷㅣㅣㅐ)로 조합돼 깨지지만,
+            유니코드 입력은 IME를 거치지 않고 글자 그대로 들어간다 (한영 전환 불필요, 다국어도 동일)."""
+            units = ch.encode("utf-16-le")
+            codes = [units[i] | (units[i + 1] << 8) for i in range(0, len(units), 2)]
+            extra = ctypes.c_ulong(0)
+            events = []
+            for code in codes:  # 서로게이트 페어(이모지 등)는 두 코드 단위를 차례로
+                for flags in (_KEYEVENTF_UNICODE, _KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP):
+                    ii = _InputUnion()
+                    ii.ki = _KeyBdInput(0, code, flags, 0, ctypes.pointer(extra))
+                    events.append(_Input(_INPUT_KEYBOARD, ii))
+            arr = (_Input * len(events))(*events)
+            return _user32.SendInput(len(events), arr, ctypes.sizeof(_Input)) == len(events)
 
         def get_foreground_window_title():
             """현재 전경(포커스)에 있는 창의 제목을 반환. 실패 시 빈 문자열."""
@@ -384,7 +401,7 @@ def get_settings() -> QSettings:
 #  - 버전별 파일은 GitHub 저장소의 versions/ 폴더에 둠 (wow_chat_translator_ocr_v1.0.0.pyw 형식).
 #    우클릭 메뉴에서 그 목록을 받아 원하는 버전으로 되돌릴 수 있음 (PC에는 따로 보관하지 않음).
 # ------------------------------------------------------------------
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 UPDATE_RAW_URL = ("https://raw.githubusercontent.com/tunup001-bot/wow-chat-translator/"
                   "main/wow_chat_translator_ocr.pyw")
 SELF_PATH = os.path.abspath(__file__)
@@ -987,15 +1004,18 @@ class RegionSelectOverlay(QWidget):
             self.close()
 
 
-class RegionEditOverlay(QWidget):
-    """등록된 OCR 영역들을 화면 위에서 직접 수정하는 오버레이.
-      - 영역 안쪽 드래그: 이동 / 모서리·변 드래그: 크기 조정
-      - 빈 곳 드래그: 새 영역 추가 / 우클릭 또는 Delete: 삭제
-      - Enter: 적용 / Esc: 취소(변경 없음)
-    finished(list|None): 수정된 영역 dict 리스트, 취소면 None."""
-    finished = Signal(object)
-    MIN = 20
-    HANDLE = 8
+class RegionBorderOverlay(QWidget):
+    """OCR 채팅창 감시 영역을 화면에 항상 표시하는 노란 테두리 - 이 테두리를 직접 조절한다.
+      - 테두리/모서리에 마우스를 올리면 크기 조절 화살표 커서 → 드래그로 크기 조절
+      - 왼쪽 위 'OCR n' 라벨 드래그: 영역 이동 / 라벨 우클릭: 영역 삭제
+    창에 마스크를 씌워 '테두리 띠 + 라벨'만 마우스를 받고, 안쪽은 클릭이 게임으로
+    그대로 통과한다 (게임 조작을 방해하지 않음). 포커스도 가져가지 않는다."""
+    changed = Signal(int, QRect)        # (0부터 시작하는 영역 번호, 새 전역 좌표 사각형) - 놓을 때 1회
+    delete_requested = Signal(int)
+
+    T = 6        # 마우스로 잡을 수 있는 테두리 두께
+    CORNER = 14  # 모서리로 인식하는 길이
+    MIN = 40
 
     _CURSORS = {
         "tl": Qt.SizeFDiagCursor, "br": Qt.SizeFDiagCursor,
@@ -1005,194 +1025,6 @@ class RegionEditOverlay(QWidget):
         "move": Qt.SizeAllCursor,
     }
 
-    def __init__(self, regions):
-        super().__init__()
-        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
-        self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setMouseTracking(True)
-        self.setFocusPolicy(Qt.StrongFocus)
-        self.setCursor(Qt.CrossCursor)
-
-        virtual_geo = QRect()
-        for screen in QApplication.screens():
-            virtual_geo = virtual_geo.united(screen.geometry())
-        self.setGeometry(virtual_geo)
-        self._origin = virtual_geo.topLeft()
-
-        self._rects = [QRect(r["left"] - self._origin.x(), r["top"] - self._origin.y(),
-                             r["width"], r["height"]) for r in regions]
-        self._sel = 0 if self._rects else -1
-        self._mode = None
-        self._start = None
-        self._orig = None
-        self._new_rect = None
-        self._done = False
-
-    # ---- 히트 테스트 ----
-    def _hit(self, rect, p):
-        m = self.HANDLE
-        if not rect.adjusted(-m, -m, m, m).contains(p):
-            return None
-        l = abs(p.x() - rect.left()) <= m
-        r = abs(p.x() - rect.right()) <= m
-        t = abs(p.y() - rect.top()) <= m
-        b = abs(p.y() - rect.bottom()) <= m
-        if t and l: return "tl"
-        if t and r: return "tr"
-        if b and l: return "bl"
-        if b and r: return "br"
-        if t: return "t"
-        if b: return "b"
-        if l: return "l"
-        if r: return "r"
-        return "move" if rect.contains(p) else None
-
-    def _pick(self, p):
-        order = list(range(len(self._rects)))[::-1]
-        if self._sel in order:  # 선택된 영역을 가장 먼저 검사 (겹쳐 있어도 선택 영역 조작 가능)
-            order.remove(self._sel)
-            order.insert(0, self._sel)
-        for i in order:
-            mode = self._hit(self._rects[i], p)
-            if mode:
-                return i, mode
-        return -1, None
-
-    # ---- 마우스 ----
-    def mousePressEvent(self, event):
-        p = event.position().toPoint()
-        if event.button() == Qt.RightButton:
-            i, _ = self._pick(p)
-            if i >= 0:
-                self._delete(i)
-            return
-        if event.button() != Qt.LeftButton:
-            return
-        i, mode = self._pick(p)
-        self._start = p
-        if i >= 0:
-            self._sel = i
-            self._mode = mode
-            self._orig = QRect(self._rects[i])
-        else:
-            self._mode = "new"
-            self._new_rect = QRect(p, p)
-        self.update()
-
-    def mouseMoveEvent(self, event):
-        p = event.position().toPoint()
-        if self._mode is None:
-            _, mode = self._pick(p)
-            self.setCursor(self._CURSORS.get(mode, Qt.CrossCursor))
-            return
-        dx, dy = p.x() - self._start.x(), p.y() - self._start.y()
-        if self._mode == "new":
-            self._new_rect = QRect(self._start, p).normalized()
-        elif self._mode == "move":
-            r = QRect(self._orig)
-            x = max(0, min(r.x() + dx, self.width() - r.width()))
-            y = max(0, min(r.y() + dy, self.height() - r.height()))
-            r.moveTo(x, y)
-            self._rects[self._sel] = r
-        else:
-            o = self._orig
-            x1, y1, x2, y2 = o.x(), o.y(), o.x() + o.width(), o.y() + o.height()
-            if "l" in self._mode: x1 = min(o.x() + dx, x2 - self.MIN)
-            if "r" in self._mode: x2 = max(o.x() + o.width() + dx, x1 + self.MIN)
-            if "t" in self._mode: y1 = min(o.y() + dy, y2 - self.MIN)
-            if "b" in self._mode: y2 = max(o.y() + o.height() + dy, y1 + self.MIN)
-            x1, y1 = max(0, x1), max(0, y1)
-            x2, y2 = min(self.width(), x2), min(self.height(), y2)
-            self._rects[self._sel] = QRect(x1, y1, x2 - x1, y2 - y1)
-        self.update()
-
-    def mouseReleaseEvent(self, event):
-        if event.button() != Qt.LeftButton:
-            return
-        if self._mode == "new" and self._new_rect is not None:
-            r = self._new_rect
-            if r.width() >= self.MIN and r.height() >= self.MIN:
-                self._rects.append(r)
-                self._sel = len(self._rects) - 1
-        self._mode = None
-        self._new_rect = None
-        self.update()
-
-    def _delete(self, i):
-        del self._rects[i]
-        self._sel = min(self._sel, len(self._rects) - 1) if self._rects else -1
-        self.update()
-
-    # ---- 키보드 ----
-    def keyPressEvent(self, event):
-        key = event.key()
-        if key == Qt.Key_Escape:
-            self._finish(None)
-        elif key in (Qt.Key_Return, Qt.Key_Enter):
-            self._finish([{"left": r.x() + self._origin.x(), "top": r.y() + self._origin.y(),
-                           "width": r.width(), "height": r.height()} for r in self._rects])
-        elif key in (Qt.Key_Delete, Qt.Key_Backspace) and self._sel >= 0:
-            self._delete(self._sel)
-
-    def _finish(self, payload):
-        if self._done:
-            return
-        self._done = True
-        self.finished.emit(payload)
-        self.close()
-
-    def closeEvent(self, event):
-        if not self._done:  # 다른 경로로 닫혀도 감시 재개 등 후처리가 되도록 취소로 통지
-            self._done = True
-            self.finished.emit(None)
-        event.accept()
-
-    # ---- 그리기 ----
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(0, 0, 0, 90))
-        for i, r in enumerate(self._rects):
-            sel = (i == self._sel)
-            color = QColor("#4CAF50") if sel else QColor("#FFC107")
-            painter.setPen(QPen(color, 2))
-            painter.setBrush(QColor(color.red(), color.green(), color.blue(), 50 if sel else 30))
-            painter.drawRect(r)
-            tag = f"OCR {i + 1}  {r.width()}x{r.height()}"
-            tag_w = painter.fontMetrics().horizontalAdvance(tag) + 10
-            painter.setPen(QPen(QColor("#000000")))
-            painter.setBrush(color)
-            painter.drawRect(r.x(), r.y() - 17 if r.y() >= 17 else r.y(), tag_w, 16)
-            painter.drawText(r.x() + 5, (r.y() - 5) if r.y() >= 17 else (r.y() + 12), tag)
-            if sel:
-                painter.setBrush(QColor("#FFFFFF"))
-                painter.setPen(QPen(QColor("#4CAF50"), 1))
-                hs = 4
-                for cx, cy in ((r.left(), r.top()), (r.center().x(), r.top()), (r.right(), r.top()),
-                               (r.left(), r.center().y()), (r.right(), r.center().y()),
-                               (r.left(), r.bottom()), (r.center().x(), r.bottom()), (r.right(), r.bottom())):
-                    painter.drawRect(cx - hs, cy - hs, hs * 2, hs * 2)
-        if self._new_rect is not None:
-            painter.setPen(QPen(QColor("#2196F3"), 2))
-            painter.setBrush(QColor(33, 150, 243, 40))
-            painter.drawRect(self._new_rect)
-        # 안내문 (주 모니터 위쪽 가운데)
-        text = ("영역 수정:  안쪽 드래그=이동  |  모서리/변 드래그=크기  |  빈 곳 드래그=새 영역  |  "
-                "우클릭/Delete=삭제  |  Enter=적용  |  Esc=취소")
-        screen = QApplication.primaryScreen().geometry().translated(-self._origin)
-        tw = painter.fontMetrics().horizontalAdvance(text) + 24
-        box = QRect(screen.center().x() - tw // 2, screen.top() + 12, tw, 28)
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor(0, 0, 0, 200))
-        painter.drawRoundedRect(box, 6, 6)
-        painter.setPen(QPen(QColor("#FFFFFF")))
-        painter.drawText(box, Qt.AlignCenter, text)
-
-
-class RegionBorderOverlay(QWidget):
-    """OCR 채팅창 감시 영역을 화면에 항상 표시해주는 테두리 오버레이.
-    클릭/입력을 그대로 통과시켜(클릭스루) 게임 조작을 방해하지 않고,
-    영역 번호만 테두리 왼쪽 위에 작게 표시한다."""
-
     def __init__(self, left: int, top: int, width: int, height: int, index: int):
         super().__init__()
         self.setWindowFlags(
@@ -1200,26 +1032,96 @@ class RegionBorderOverlay(QWidget):
             | Qt.WindowDoesNotAcceptFocus
         )
         self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setAttribute(Qt.WA_TransparentForMouseEvents)  # 클릭이 아래 창으로 그대로 통과
         self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setMouseTracking(True)
+        self.setToolTip("테두리 드래그: 크기 조절  |  'OCR' 라벨 드래그: 이동  |  라벨 우클릭: 삭제")
         self.index = index
+        self._label = f"OCR {index}"
+        self._drag = None  # (mode, 시작 전역좌표, 시작 geometry)
         self.setGeometry(left, top, width, height)
+        self._update_mask()
 
+    def _tag_rect(self) -> QRect:
+        return QRect(self.CORNER, 0, 8 * len(self._label) + 10, 16)
+
+    def _update_mask(self):
+        inner = QRegion(self.rect().adjusted(self.T, self.T, -self.T, -self.T))
+        self.setMask(QRegion(self.rect()).subtracted(inner).united(QRegion(self._tag_rect())))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_mask()
+
+    # ---- 히트 테스트 ----
+    def _mode_at(self, p):
+        if self._tag_rect().contains(p):
+            return "move"
+        w, h, T, C = self.width(), self.height(), self.T, self.CORNER
+        l, r, t, b = p.x() < T, p.x() >= w - T, p.y() < T, p.y() >= h - T
+        if not (l or r or t or b):
+            return None
+        h_edge, v_edge = (t or b), (l or r)
+        top = t or (v_edge and p.y() < C)
+        bottom = (not top) and (b or (v_edge and p.y() >= h - C))
+        left = l or (h_edge and p.x() < C)
+        right = (not left) and (r or (h_edge and p.x() >= w - C))
+        mode = ("t" if top else "b" if bottom else "") + ("l" if left else "r" if right else "")
+        return mode or None
+
+    # ---- 마우스 ----
+    def mousePressEvent(self, event):
+        mode = self._mode_at(event.position().toPoint())
+        if mode is None:
+            return
+        if event.button() == Qt.RightButton:
+            if mode == "move":
+                menu = QMenu(self)
+                act = menu.addAction(f"영역 {self.index} 삭제")
+                if menu.exec(event.globalPosition().toPoint()) is act:
+                    self.delete_requested.emit(self.index - 1)
+            return
+        if event.button() == Qt.LeftButton:
+            self._drag = (mode, event.globalPosition().toPoint(), self.geometry())
+
+    def mouseMoveEvent(self, event):
+        if self._drag is None:
+            self.setCursor(self._CURSORS.get(self._mode_at(event.position().toPoint()), Qt.ArrowCursor))
+            return
+        mode, start, orig = self._drag
+        d = event.globalPosition().toPoint() - start
+        if mode == "move":
+            self.setGeometry(orig.translated(d))
+            return
+        x1, y1, x2, y2 = orig.x(), orig.y(), orig.x() + orig.width(), orig.y() + orig.height()
+        if "l" in mode: x1 = min(x1 + d.x(), x2 - self.MIN)
+        if "r" in mode: x2 = max(x2 + d.x(), x1 + self.MIN)
+        if "t" in mode: y1 = min(y1 + d.y(), y2 - self.MIN)
+        if "b" in mode: y2 = max(y2 + d.y(), y1 + self.MIN)
+        self.setGeometry(x1, y1, x2 - x1, y2 - y1)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._drag is not None:
+            self._drag = None
+            self.changed.emit(self.index - 1, self.geometry())
+
+    # ---- 그리기 ----
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        pen = QPen(QColor("#FFC107"), 2)
-        painter.setPen(pen)
+        # 잡을 수 있는 띠(반투명) + 바깥 2px 실선
+        band = QPainterPath()
+        band.addRect(self.rect())
+        band.addRect(self.rect().adjusted(self.T, self.T, -self.T, -self.T))
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(255, 193, 7, 90))
+        painter.drawPath(band)
+        painter.setPen(QPen(QColor("#FFC107"), 2))
         painter.setBrush(Qt.NoBrush)
         painter.drawRect(1, 1, self.width() - 2, self.height() - 2)
-
-        label = f"OCR {self.index}"
+        tag = self._tag_rect()
         painter.setPen(QPen(QColor("#000000")))
-        painter.setBrush(QColor(255, 193, 7, 220))
-        text_w = 8 * len(label) + 10
-        painter.drawRect(0, 0, text_w, 16)
-        painter.setPen(QPen(QColor("#000000")))
-        painter.drawText(5, 12, label)
+        painter.setBrush(QColor(255, 193, 7, 235))
+        painter.drawRect(tag)
+        painter.drawText(tag.x() + 5, tag.y() + 12, self._label)
 
 
 # ------------------------------------------------------------------
@@ -2019,8 +1921,12 @@ def post_key_to_window(hwnd, key_str: str, hold_sec: float = 0.02) -> bool:
 def _type_slowly(kb, text: str, delay: float = 0.012):
     """한꺼번에 몰아 치면 게임이 글자를 놓치는 경우가 있어서(특히 맨 앞 "/p" 같은
     채널 명령어가 깨지면 "알 수 없는 명령어" 메시지가 뜸) 글자마다 아주 짧게 쉰다."""
+    text = text.replace("\r", " ").replace("\n", " ")  # 줄바꿈이 섞이면 중간에 전송돼 버림
     for ch in text:
-        kb.type(ch)
+        # pynput의 kb.type 은 영문 소문자를 가상키로 보내서 한/영 IME가 한글이면 자모로 깨짐
+        # -> 유니코드 입력을 우선 사용하고, 실패할 때만 기존 방식으로 폴백
+        if not (SCANCODE_INPUT_OK and send_unicode_char(ch)):
+            kb.type(ch)
         time.sleep(delay)
 
 
@@ -3154,8 +3060,32 @@ class ChatOverlayWidget(QWidget):
             return
         for i, r in enumerate(self.regions):
             widget = RegionBorderOverlay(r["left"], r["top"], r["width"], r["height"], i + 1)
+            widget.changed.connect(self._on_region_border_changed)
+            # 삭제는 테두리 위젯 자신의 이벤트 안에서 그 위젯을 없애게 되므로 한 박자 늦춰서 처리
+            widget.delete_requested.connect(lambda idx: QTimer.singleShot(0, lambda: self._delete_region(idx)))
             widget.show()
             self.region_border_widgets.append(widget)
+
+    def _on_region_border_changed(self, idx: int, rect: QRect):
+        """노란 테두리를 끌어서 위치/크기를 바꿨을 때: 저장하고 OCR 스레드만 새 영역으로 재시작
+        (번역 엔진/이미 본 채팅 기록은 그대로 유지)."""
+        if not (0 <= idx < len(self.regions)):
+            return
+        self.regions[idx] = {"left": rect.x(), "top": rect.y(),
+                             "width": rect.width(), "height": rect.height()}
+        self._save_regions()
+        if self.watching:
+            self._restart_ocr_threads()
+
+    def _delete_region(self, idx: int):
+        if not (0 <= idx < len(self.regions)):
+            return
+        del self.regions[idx]
+        self._save_regions()
+        self._refresh_region_borders()
+        if self.watching:
+            self._restart_ocr_threads()
+        self._refresh_hint()
 
     def _toggle_region_borders(self):
         self.show_region_borders = not self.show_region_borders
@@ -3617,11 +3547,6 @@ class ChatOverlayWidget(QWidget):
         region_action.triggered.connect(self._choose_region)
         region_menu.addAction(region_action)
 
-        edit_region_action = QAction("영역 편집 (이동/크기 조정/삭제)...", self)
-        edit_region_action.triggered.connect(self._edit_regions)
-        edit_region_action.setEnabled(bool(self.regions))
-        region_menu.addAction(edit_region_action)
-
         clear_region_action = QAction("영역 전체 초기화", self)
         clear_region_action.triggered.connect(self._on_clear_regions_clicked)
         clear_region_action.setEnabled(bool(self.regions))
@@ -3923,30 +3848,6 @@ class ChatOverlayWidget(QWidget):
         if getattr(self, "_region_was_watching", False):
             self._start_watch()
 
-    def _edit_regions(self):
-        if not self.regions:
-            return
-        was_watching = self.watching
-        if was_watching:
-            self._stop_watch()
-        self._region_was_watching = was_watching
-        for w in self.region_border_widgets:  # 편집 화면과 겹쳐 보이지 않게 잠시 숨김
-            w.hide()
-        self._region_overlay = RegionEditOverlay(self.regions)
-        self._region_overlay.finished.connect(self._on_regions_edited)
-        self._region_overlay.show()
-        self._region_overlay.activateWindow()
-        self._region_overlay.setFocus()
-
-    def _on_regions_edited(self, regions):
-        if regions is not None:
-            self.regions = regions
-            self._save_regions()
-        self._refresh_region_borders()
-        self._refresh_hint()
-        if getattr(self, "_region_was_watching", False):
-            self._start_watch()
-
     def _on_clear_regions_clicked(self):
         if self.watching:
             self._stop_watch()
@@ -4016,6 +3917,13 @@ class ChatOverlayWidget(QWidget):
         # 번역 엔진 오류는 게임 플레이 중 화면을 가리지 않도록 하단 힌트에 짧게만 표시
         self.translate_manager.engine_error.connect(self._on_engine_error)
 
+        self._spawn_ocr_threads()
+
+        self.watching = True
+        self.status_dot.setStyleSheet("color: #4CAF50; font-size: 12px;")
+        self._refresh_hint()
+
+    def _spawn_ocr_threads(self):
         self.ocr_threads = []
         for region in self.regions:
             thread = OcrCaptureThread(
@@ -4031,9 +3939,19 @@ class ChatOverlayWidget(QWidget):
             thread.start()
             self.ocr_threads.append(thread)
 
-        self.watching = True
-        self.status_dot.setStyleSheet("color: #4CAF50; font-size: 12px;")
-        self._refresh_hint()
+    def _stop_ocr_threads(self):
+        for thread in self.ocr_threads:
+            thread.stop()
+        for thread in self.ocr_threads:
+            thread.wait(1500)
+        self.ocr_threads = []
+
+    def _restart_ocr_threads(self):
+        self._stop_ocr_threads()
+        if self.regions:
+            self._spawn_ocr_threads()
+        else:
+            self._stop_watch()
 
     def _should_skip_color_sampling(self, name: str) -> bool:
         """OCR 스레드에서 호출(읽기만 함). 자동 색 감지를 껐거나 이미 직업이 확정된
@@ -4041,11 +3959,7 @@ class ChatOverlayWidget(QWidget):
         return (not self.auto_sender_colors_enabled) or (name in self.sender_class_map)
 
     def _stop_watch(self):
-        for thread in self.ocr_threads:
-            thread.stop()
-        for thread in self.ocr_threads:
-            thread.wait(1500)
-        self.ocr_threads = []
+        self._stop_ocr_threads()
         if self.translate_manager:
             self.translate_manager.stop()
             self.translate_manager = None
