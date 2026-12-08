@@ -115,7 +115,23 @@ Say 'Verifying ...'
 $test = 'import PySide6, pytesseract, PIL, numpy, mss, pynput, win32gui, requests, cv2, deep_translator; print("ALL IMPORTS OK")'
 & $py -c $test
 
+# ---- 6. download the program itself ----
+$appDir = Join-Path ([Environment]::GetFolderPath('Desktop')) 'WoWChatTranslator'
+$appFile = Join-Path $appDir 'wow_chat_translator_ocr.pyw'
+New-Item -ItemType Directory -Force -Path $appDir | Out-Null
+if (Test-Path $appFile) {
+    Copy-Item $appFile "$appFile.bak" -Force
+    Say 'Existing file backed up as .pyw.bak'
+}
+Say 'Downloading wow_chat_translator_ocr.pyw ...'
+try {
+    Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/tunup001-bot/wow-chat-translator/main/wow_chat_translator_ocr.pyw' -OutFile $appFile
+    Say "Program: $appFile" 'Green'
+} catch {
+    Say "Failed to download program: $($_.Exception.Message)" 'Red'
+}
+
 Write-Host ''
-Say 'Done. Put wow_chat_translator_ocr.pyw anywhere and double-click it.' 'Green'
+Say "Done. Double-click: $appFile" 'Green'
 Say 'Gemini API key is required: right-click menu > translation settings.' 'Green'
 Read-Host 'Press Enter to close'
