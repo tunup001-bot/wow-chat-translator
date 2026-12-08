@@ -58,6 +58,8 @@ import shutil
 import subprocess
 import html
 import unicodedata
+import faulthandler
+import traceback
 import requests
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, Future
@@ -73,7 +75,8 @@ except Exception:
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QListWidget, QListWidgetItem, QFileDialog, QMenu, QSizeGrip, QInputDialog,
-    QPushButton, QLineEdit, QStyledItemDelegate, QColorDialog, QFontDialog, QComboBox, QMessageBox
+    QPushButton, QLineEdit, QStyledItemDelegate, QColorDialog, QFontDialog, QComboBox, QMessageBox,
+    QDialog, QDialogButtonBox, QFormLayout
 )
 from PySide6.QtCore import Qt, QThread, QObject, Signal, QSettings, QPoint, QSize, QRect, QTimer
 from PySide6.QtGui import (
@@ -240,16 +243,19 @@ else:
 
 # --- 게임 쪽 프레임/입력 끊김 줄이기 ---
 # 1) Tesseract(OpenMP)가 모든 코어를 한꺼번에 잡아먹지 않게 프로세스당 1스레드로 제한
-# 2) 이 프로그램(과 자식 프로세스인 tesseract)을 '보통 이하' 우선순위로 내려서
-#    CPU가 모자랄 때 게임이 항상 우선권을 갖게 함
+# 2) tesseract.exe 자식 프로세스만 '보통 이하' 우선순위로 실행 (프로그램 자체 UI/입력 스레드는
+#    보통 우선순위 그대로라 창/다이얼로그가 굼떠지지 않음. CPU가 모자랄 때만 게임이 우선)
 os.environ.setdefault("OMP_THREAD_LIMIT", "1")
-if sys.platform == "win32":
+if sys.platform == "win32" and "pytesseract" in globals():
     try:
-        from ctypes import wintypes as _wt
-        _k32 = ctypes.windll.kernel32
-        _k32.GetCurrentProcess.restype = _wt.HANDLE
-        _k32.SetPriorityClass.argtypes = [_wt.HANDLE, _wt.DWORD]
-        _k32.SetPriorityClass(_k32.GetCurrentProcess(), 0x00004000)  # BELOW_NORMAL_PRIORITY_CLASS
+        _orig_subprocess_args = pytesseract.pytesseract.subprocess_args
+
+        def _low_priority_subprocess_args(include_stdout=True):
+            kwargs = _orig_subprocess_args(include_stdout)
+            kwargs["creationflags"] = kwargs.get("creationflags", 0) | 0x00004000  # BELOW_NORMAL_PRIORITY_CLASS
+            return kwargs
+
+        pytesseract.pytesseract.subprocess_args = _low_priority_subprocess_args
     except Exception:
         pass
 
@@ -401,7 +407,7 @@ def get_settings() -> QSettings:
 #  - 버전별 파일은 GitHub 저장소의 versions/ 폴더에 둠 (wow_chat_translator_ocr_v1.0.0.pyw 형식).
 #    우클릭 메뉴에서 그 목록을 받아 원하는 버전으로 되돌릴 수 있음 (PC에는 따로 보관하지 않음).
 # ------------------------------------------------------------------
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 UPDATE_RAW_URL = ("https://raw.githubusercontent.com/tunup001-bot/wow-chat-translator/"
                   "main/wow_chat_translator_ocr.pyw")
 SELF_PATH = os.path.abspath(__file__)
@@ -489,6 +495,203 @@ class BackgroundCall(QThread):
             self.done.emit(self._fn(), "")
         except Exception as e:
             self.done.emit(None, str(e)[:80])
+
+
+_BG_KEEP = set()  # 실행 중인 스레드가 (대화상자가 먼저 닫혀도) 파괴되지 않게 참조 유지
+
+
+def start_background(fn, on_done):
+    th = BackgroundCall(fn)
+    th.done.connect(on_done)
+    _BG_KEEP.add(th)
+    th.finished.connect(lambda t=th: _BG_KEEP.discard(t))
+    th.start()
+    return th
+
+
+# ------------------------------------------------------------------
+# 다이얼로그 헬퍼: 투명/프레임 없는 오버레이 창을 부모로 삼지 않고(부모가 반투명 Tool 창이면
+# 일부 환경에서 클릭/이동이 먹통이 되거나 네이티브 파일창이 튕김) 항상 위에 뜨는 독립 창으로 띄움.
+# ------------------------------------------------------------------
+def _on_top(dlg):
+    dlg.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+    return dlg
+
+
+def _input_dialog(title, label):
+    dlg = _on_top(QInputDialog(None))
+    dlg.setWindowTitle(title)
+    dlg.setLabelText(label)
+    return dlg
+
+
+def ask_text(title, label, text=""):
+    dlg = _input_dialog(title, label)
+    dlg.setInputMode(QInputDialog.TextInput)
+    dlg.setTextValue(text)
+    dlg.resize(460, dlg.sizeHint().height())
+    ok = bool(dlg.exec())
+    return dlg.textValue(), ok
+
+
+def ask_multiline(title, label, text=""):
+    dlg = _input_dialog(title, label)
+    dlg.setOption(QInputDialog.UsePlainTextEditForTextInput, True)
+    dlg.setTextValue(text)
+    dlg.resize(560, 380)
+    ok = bool(dlg.exec())
+    return dlg.textValue(), ok
+
+
+def ask_int(title, label, value=0, minimum=-2147483647, maximum=2147483647, step=1):
+    dlg = _input_dialog(title, label)
+    dlg.setInputMode(QInputDialog.IntInput)
+    dlg.setIntRange(minimum, maximum)
+    dlg.setIntStep(step)
+    dlg.setIntValue(value)
+    ok = bool(dlg.exec())
+    return dlg.intValue(), ok
+
+
+def ask_double(title, label, value=0.0, minimum=-2147483647.0, maximum=2147483647.0, decimals=1):
+    dlg = _input_dialog(title, label)
+    dlg.setInputMode(QInputDialog.DoubleInput)
+    dlg.setDoubleDecimals(decimals)
+    dlg.setDoubleRange(minimum, maximum)
+    dlg.setDoubleValue(value)
+    ok = bool(dlg.exec())
+    return dlg.doubleValue(), ok
+
+
+def ask_item(title, label, items, current=0, editable=False):
+    dlg = _input_dialog(title, label)
+    dlg.setComboBoxItems(list(items))
+    dlg.setComboBoxEditable(editable)
+    if 0 <= current < len(items):
+        dlg.setTextValue(items[current])
+    ok = bool(dlg.exec())
+    return dlg.textValue(), ok
+
+
+def ask_yes_no(title, text) -> bool:
+    box = _on_top(QMessageBox(QMessageBox.Question, title, text, QMessageBox.Yes | QMessageBox.No, None))
+    return box.exec() == QMessageBox.Yes
+
+
+def ask_color(initial, title):
+    dlg = _on_top(QColorDialog(initial, None))
+    dlg.setWindowTitle(title)
+    return dlg.selectedColor() if dlg.exec() else QColor()
+
+
+def ask_font(initial, title):
+    dlg = _on_top(QFontDialog(initial, None))
+    dlg.setWindowTitle(title)
+    ok = bool(dlg.exec())
+    return dlg.selectedFont(), ok
+
+
+def ask_open_file(title, start_dir, name_filter) -> str:
+    """Qt 자체 파일 선택창 사용 (Windows 네이티브 창은 셸 확장 DLL 때문에 튕기는 경우가 있음)."""
+    dlg = _on_top(QFileDialog(None, title, start_dir or "", name_filter))
+    dlg.setFileMode(QFileDialog.ExistingFile)
+    dlg.setOption(QFileDialog.DontUseNativeDialog, True)
+    dlg.resize(760, 480)
+    if dlg.exec():
+        files = dlg.selectedFiles()
+        return files[0] if files else ""
+    return ""
+
+
+GEMINI_MODEL_PAID = "gemini-2.5-flash"
+# 목록 새로고침 전에 보여줄 기본 후보 (그 외 모델은 직접 입력하거나 '목록 불러오기'로 확인)
+GEMINI_PRESETS = {
+    "free": ["gemini-2.5-flash-lite", "gemini-2.5-flash"],
+    "paid": ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"],
+}
+
+
+def fetch_gemini_model_ids(api_key: str):
+    """내 API 키로 generateContent 가 가능한 gemini 모델 ID 목록."""
+    resp = requests.get(
+        "https://generativelanguage.googleapis.com/v1beta/models",
+        params={"pageSize": 200},
+        headers=dict(_HTTP_HEADERS, **{"x-goog-api-key": api_key}),
+        timeout=10,
+    )
+    resp.raise_for_status()
+    ids = set()
+    for m in resp.json().get("models", []):
+        name = (m.get("name") or "").replace("models/", "")
+        if name.startswith("gemini") and "generateContent" in (m.get("supportedGenerationMethods") or []):
+            ids.add(name)
+    return sorted(ids)
+
+
+class GeminiModelDialog(QDialog):
+    """무료 키용 / 유료 키용 Gemini 모델을 각각 고르는 창.
+    현재 요금제(메뉴 > Gemini 요금제)에 해당하는 모델이 실제로 사용된다."""
+
+    def __init__(self, models: dict, api_key: str, current_tier: str):
+        super().__init__(None)
+        self.setWindowTitle("Gemini 모델 설정")
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+        self._api_key = api_key
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel(
+            "요금제별로 쓸 모델을 고르세요. 목록에 없으면 직접 입력해도 됩니다.\n"
+            "실제 사용되는 모델은 현재 선택된 요금제(우클릭 → 번역 설정 → Gemini 요금제) 기준입니다."
+        ))
+        form = QFormLayout()
+        self.combos = {}
+        for tier, label in (("free", "무료 키 모델"), ("paid", "유료 키 모델")):
+            cb = QComboBox()
+            cb.setEditable(True)
+            cb.setMinimumWidth(300)
+            self._fill(cb, tier, models[tier])
+            self.combos[tier] = cb
+            form.addRow(label + (" (사용 중)" if tier == current_tier else ""), cb)
+        lay.addLayout(form)
+        self.refresh_btn = QPushButton("내 API 키로 사용 가능한 모델 목록 불러오기")
+        self.refresh_btn.clicked.connect(self._refresh)
+        lay.addWidget(self.refresh_btn)
+        self.status = QLabel("")
+        lay.addWidget(self.status)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        lay.addWidget(buttons)
+
+    def _fill(self, cb, tier, current, extra=()):
+        seen, items = set(), []
+        for m in list(GEMINI_PRESETS[tier]) + list(extra) + [current]:
+            if m and m not in seen:
+                seen.add(m)
+                items.append(m)
+        cb.clear()
+        cb.addItems(items)
+        cb.setCurrentText(current)
+
+    def _refresh(self):
+        if not self._api_key:
+            self.status.setText("먼저 Gemini API 키를 설정하세요.")
+            return
+        self.refresh_btn.setEnabled(False)
+        self.status.setText("불러오는 중...")
+        start_background(lambda: fetch_gemini_model_ids(self._api_key), self._on_models)
+
+    def _on_models(self, ids, err):
+        self.refresh_btn.setEnabled(True)
+        if err or not ids:
+            self.status.setText(f"목록 불러오기 실패: {err or '결과 없음'}")
+            return
+        for tier, cb in self.combos.items():
+            self._fill(cb, tier, cb.currentText().strip(), extra=ids)
+        self.status.setText(f"{len(ids)}개 모델을 불러왔어요. 드롭다운에서 고르세요.")
+
+    def selected_models(self) -> dict:
+        defaults = {"free": GEMINI_MODEL, "paid": GEMINI_MODEL_PAID}
+        return {t: (cb.currentText().strip() or defaults[t]) for t, cb in self.combos.items()}
 
 
 def read_pending_version():
@@ -2007,7 +2210,7 @@ GEMINI_SYSTEM_PROMPT = (
     "hi/hello/gg/bye/ty 같은 단순 인사·감탄·한 단어. 뜻이 통하는 문장일 때만 번역해."
 )
 
-GEMINI_MODEL = "gemini-2.5-flash-lite"  # 기본 모델. 메뉴 > 번역 설정 > Gemini 모델 변경 에서 바꿀 수 있음
+GEMINI_MODEL = "gemini-2.5-flash-lite"  # 무료 키 기본 모델. 메뉴 > 번역 설정 > Gemini 모델 설정 에서 요금제별로 바꿀 수 있음
 
 # 채팅이 몰릴 때 메시지마다 API를 한 번씩 부르면 무료 한도/지연 때문에 줄이 밀림.
 # 몰려 있는 메시지들을 한 번의 요청으로 묶어서 번역한다.
@@ -2746,7 +2949,14 @@ class ChatOverlayWidget(QWidget):
         self.gemini_tier = self.settings.value("gemini_tier", "free", str)  # free / paid
         if self.gemini_tier not in ("free", "paid"):
             self.gemini_tier = "free"
-        self.gemini_model = self.settings.value("gemini_model", GEMINI_MODEL, str) or GEMINI_MODEL
+        # 요금제별 모델 (예전 단일 설정값은 무료 모델로 이어받음)
+        self.gemini_models = {
+            "free": (self.settings.value("gemini_model_free",
+                                         self.settings.value("gemini_model", GEMINI_MODEL, str), str)
+                     or GEMINI_MODEL),
+            "paid": self.settings.value("gemini_model_paid", GEMINI_MODEL_PAID, str) or GEMINI_MODEL_PAID,
+        }
+        self.gemini_model = self.gemini_models[self.gemini_tier]
         # 파파고 연동은 제거함 - 혹시 예전에 저장된 키가 남아있으면 폐기
         self.settings.remove("papago_client_id")
         self.settings.remove("papago_client_secret")
@@ -2956,17 +3166,13 @@ class ChatOverlayWidget(QWidget):
             return
         self.hint_label.setText("")
         labels = [f"v{v}" for v, _ in versions]
-        label, ok = QInputDialog.getItem(
-            self, "이전 버전으로 되돌리기", f"되돌릴 버전 선택 (현재 v{APP_VERSION})", labels, 0, False
+        label, ok = ask_item("이전 버전으로 되돌리기", f"되돌릴 버전 선택 (현재 v{APP_VERSION})", labels, 0, False
         )
         if not ok:
             return
         ver, url = versions[labels.index(label)]
-        r = QMessageBox.question(
-            self, "이전 버전으로 되돌리기",
-            f"v{ver} 으로 되돌리고 재시작할까요?\n(되돌린 뒤에는 자동 업데이트가 꺼집니다)",
-        )
-        if r != QMessageBox.Yes:
+        if not ask_yes_no("이전 버전으로 되돌리기",
+                          f"v{ver} 으로 되돌리고 재시작할까요?\n(되돌린 뒤에는 자동 업데이트가 꺼집니다)"):
             return
         self.hint_label.setText(f"v{ver} 다운로드 중...")
         th = BackgroundCall(lambda u=url: download_version_source(u))
@@ -3266,8 +3472,7 @@ class ChatOverlayWidget(QWidget):
         )
 
     def _choose_font_size(self):
-        val, ok = QInputDialog.getInt(
-            self, "글자 크기 설정", "채팅 목록 글자 크기 (10~24px)",
+        val, ok = ask_int("글자 크기 설정", "채팅 목록 글자 크기 (10~24px)",
             self.overlay_font_size, 10, 24, 1,
         )
         if not ok:
@@ -3278,7 +3483,7 @@ class ChatOverlayWidget(QWidget):
 
     def _choose_font_family(self):
         current = QFont(self.overlay_font_family or QFont().family(), self.overlay_font_size)
-        font, ok = QFontDialog.getFont(current, self, "글꼴 선택")
+        font, ok = ask_font(current, "글꼴 선택")
         if not ok:
             return
         self.overlay_font_family = font.family()
@@ -3291,10 +3496,7 @@ class ChatOverlayWidget(QWidget):
         self.list_widget.doItemsLayout()
 
     def _choose_custom_ttf(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "TTF/OTF 글꼴 파일 선택", "",
-            "글꼴 파일 (*.ttf *.otf *.ttc);;모든 파일 (*)",
-        )
+        path = ask_open_file("TTF/OTF 글꼴 파일 선택", "", "글꼴 파일 (*.ttf *.otf *.ttc);;모든 파일 (*)")
         if not path:
             return
         font_id = QFontDatabase.addApplicationFont(path)
@@ -3318,8 +3520,7 @@ class ChatOverlayWidget(QWidget):
         self.list_widget.doItemsLayout()
 
     def _choose_bg_opacity(self):
-        val, ok = QInputDialog.getInt(
-            self, "배경 투명도 설정", "배경 불투명도 % (0=완전 투명, 100=완전 불투명)",
+        val, ok = ask_int("배경 투명도 설정", "배경 불투명도 % (0=완전 투명, 100=완전 불투명)",
             self.overlay_bg_opacity, 0, 100, 1,
         )
         if not ok:
@@ -3339,7 +3540,7 @@ class ChatOverlayWidget(QWidget):
         self.list_widget.viewport().update()
 
     def _choose_text_color(self):
-        color = QColorDialog.getColor(QColor(self.custom_text_color), self, "글자 색상 선택")
+        color = ask_color(QColor(self.custom_text_color), "글자 색상 선택")
         if not color.isValid():
             return
         self.custom_text_color = color.name()
@@ -3354,7 +3555,7 @@ class ChatOverlayWidget(QWidget):
         self.list_widget.viewport().update()
 
     def _choose_outline_color(self):
-        color = QColorDialog.getColor(QColor(self.text_outline_color), self, "외곽선 색상 선택")
+        color = ask_color(QColor(self.text_outline_color), "외곽선 색상 선택")
         if not color.isValid():
             return
         self.text_outline_color = color.name()
@@ -3364,8 +3565,7 @@ class ChatOverlayWidget(QWidget):
         self.list_widget.viewport().update()
 
     def _choose_outline_width(self):
-        val, ok = QInputDialog.getInt(
-            self, "외곽선 두께 설정", "외곽선 두께 (1~5px)",
+        val, ok = ask_int("외곽선 두께 설정", "외곽선 두께 (1~5px)",
             self.text_outline_width, 1, 5, 1,
         )
         if not ok:
@@ -3375,8 +3575,7 @@ class ChatOverlayWidget(QWidget):
         self.list_widget.viewport().update()
 
     def _choose_line_spacing(self):
-        val, ok = QInputDialog.getInt(
-            self, "줄 간격 설정", "줄 간격 (50~200%, 100=기본)",
+        val, ok = ask_int("줄 간격 설정", "줄 간격 (50~200%, 100=기본)",
             self.line_spacing_percent, 50, 200, 5,
         )
         if not ok:
@@ -3449,8 +3648,7 @@ class ChatOverlayWidget(QWidget):
             f"{name}={class_key_to_ko(key)}" for name, key in self.sender_class_map.items()
         )
         class_list = "전사, 성기사, 사냥꾼, 도적, 사제, 죽음의기사, 주술사, 마법사, 흑마법사, 수도사, 드루이드, 악마사냥꾼, 기원사"
-        text, ok = QInputDialog.getMultiLineText(
-            self, "발신자 직업 색상 설정",
+        text, ok = ask_multiline("발신자 직업 색상 설정",
             "한 줄에 하나씩 \"닉네임=직업\" 형식 (닉네임 부분만 직업 색으로 표시)\n"
             "채팅에서 처음 보는 닉네임은 자동으로 기록돼요. 틀린 건 여기서 고치면\n"
             "그대로 유지되고, 지우면 다음에 다시 자동 기록됩니다.\n"
@@ -3498,8 +3696,7 @@ class ChatOverlayWidget(QWidget):
         self.settings.setValue("min_words_filter_enabled", self.min_words_filter_enabled)
 
     def _choose_ocr_min_msg_conf(self):
-        val, ok = QInputDialog.getInt(
-            self, "OCR 최소 신뢰도", "메시지 글자 인식 신뢰도 최소값 (30~95)\n"
+        val, ok = ask_int("OCR 최소 신뢰도", "메시지 글자 인식 신뢰도 최소값 (30~95)\n"
             "높일수록 잡음은 줄지만 흐릿한 진짜 채팅도 빠질 수 있어요",
             self.ocr_min_msg_conf, 30, 95, 1,
         )
@@ -3596,8 +3793,8 @@ class ChatOverlayWidget(QWidget):
         tier_menu = translate_menu.addMenu("Gemini 요금제")
         tier_group = QActionGroup(self)
         tier_group.setExclusive(True)
-        for _tier, _label in (("free", "무료 키 (천천히, 한도 보호)"),
-                              ("paid", "유료 키 (빠르게, 대기 최소)")):
+        for _tier, _label in (("free", f"무료 키 · {self.gemini_models['free']} (천천히, 한도 보호)"),
+                              ("paid", f"유료 키 · {self.gemini_models['paid']} (빠르게, 대기 최소)")):
             _a = QAction(_label, self)
             _a.setCheckable(True)
             _a.setChecked(self.gemini_tier == _tier)
@@ -3605,7 +3802,7 @@ class ChatOverlayWidget(QWidget):
             tier_group.addAction(_a)
             tier_menu.addAction(_a)
 
-        model_action = QAction(f"Gemini 모델 변경... (현재: {self.gemini_model})", self)
+        model_action = QAction("Gemini 모델 설정 (무료용 / 유료용)...", self)
         model_action.triggered.connect(self._choose_gemini_model)
         translate_menu.addAction(model_action)
 
@@ -3855,34 +4052,47 @@ class ChatOverlayWidget(QWidget):
         self._refresh_hint()
 
     def _choose_tesseract_path(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "tesseract.exe 선택", "", "Executable (tesseract.exe)"
-        )
+        cur_dir = os.path.dirname(self.tesseract_cmd) if self.tesseract_cmd else ""
+        if not os.path.isdir(cur_dir):
+            cur_dir = r"C:\Program Files\Tesseract-OCR"
+        if not os.path.isdir(cur_dir):
+            cur_dir = ""
+        path = ask_open_file("tesseract.exe 선택", cur_dir, "tesseract (tesseract.exe);;모든 파일 (*)")
         if path:
             self.tesseract_cmd = path
             self.settings.setValue("tesseract_cmd", path)
+            self.hint_label.setText(f"Tesseract 경로 설정: {path} (감시를 다시 시작하면 적용)")
 
     def _set_gemini_tier(self, tier: str):
         self.gemini_tier = "paid" if tier == "paid" else "free"
         self.settings.setValue("gemini_tier", self.gemini_tier)
+        self.gemini_model = self.gemini_models[self.gemini_tier]  # 요금제를 바꾸면 그 요금제용 모델로 전환
+        self.settings.setValue("gemini_model", self.gemini_model)
         if self.translate_manager:
             self.translate_manager.set_gemini_tier(self.gemini_tier)
+            self.translate_manager.gemini_model = self.gemini_model
+        label = "유료" if self.gemini_tier == "paid" else "무료"
+        self.hint_label.setText(f"Gemini {label} 키 · 모델: {self.gemini_model}")
 
     def _choose_gemini_model(self):
-        text, ok = QInputDialog.getText(
-            self, "Gemini 모델",
-            f"모델 ID 입력 (AI Studio 모델 목록에서 복사)\n기본값: {GEMINI_MODEL}\n비워두면 기본값 사용:",
-            text=self.gemini_model
+        dlg = GeminiModelDialog(self.gemini_models, self.gemini_api_key, self.gemini_tier)
+        if not dlg.exec():
+            return
+        self.gemini_models = dlg.selected_models()
+        self.settings.setValue("gemini_model_free", self.gemini_models["free"])
+        self.settings.setValue("gemini_model_paid", self.gemini_models["paid"])
+        self.gemini_model = self.gemini_models[self.gemini_tier]
+        self.settings.setValue("gemini_model", self.gemini_model)
+        if self.translate_manager:
+            self.translate_manager.gemini_model = self.gemini_model
+        label = "유료" if self.gemini_tier == "paid" else "무료"
+        self.hint_label.setText(
+            f"Gemini 모델 - 무료: {self.gemini_models['free']} / 유료: {self.gemini_models['paid']} "
+            f"(지금 {label} 키 사용 중)"
         )
-        if ok:
-            self.gemini_model = text.strip() or GEMINI_MODEL
-            self.settings.setValue("gemini_model", self.gemini_model)
-            if self.translate_manager:
-                self.translate_manager.gemini_model = self.gemini_model
 
     def _choose_gemini_key(self):
-        text, ok = QInputDialog.getText(
-            self, "Gemini API 키", "Gemini API 키 입력 (Google AI Studio / 비워두고 확인 시 해제):",
+        text, ok = ask_text("Gemini API 키", "Gemini API 키 입력 (Google AI Studio / 비워두고 확인 시 해제):",
             text=self.gemini_api_key
         )
         if ok:
@@ -4184,8 +4394,7 @@ class ChatOverlayWidget(QWidget):
     def _choose_clicker_key(self, slot: int):
         c = self.clickers[slot]
         current = 'space' if c["key"] == ' ' else c["key"]
-        text, ok = QInputDialog.getText(
-            self, f"{c['label']} 키 설정",
+        text, ok = ask_text(f"{c['label']} 키 설정",
             "누를 키 입력 (예: h, space, enter, tab, shift, ctrl, alt, esc)",
             text=current,
         )
@@ -4211,8 +4420,7 @@ class ChatOverlayWidget(QWidget):
 
     def _choose_clicker_speed(self, slot: int):
         c = self.clickers[slot]
-        val, ok = QInputDialog.getDouble(
-            self, f"{c['label']} 속도 설정", "초당 반복 횟수 (1.0 ~ 50.0)",
+        val, ok = ask_double(f"{c['label']} 속도 설정", "초당 반복 횟수 (1.0 ~ 50.0)",
             c["speed"], 1.0, 50.0, 1,
         )
         if not ok:
@@ -4263,8 +4471,7 @@ class ChatOverlayWidget(QWidget):
             self.hint_label.setText("백그라운드 연타 끔: 다시 포커스 기준(SendInput) 방식으로 동작합니다")
 
     def _choose_autoclick_focus_keywords(self):
-        text, ok = QInputDialog.getText(
-            self, "포커스 체크 창 이름 설정",
+        text, ok = ask_text("포커스 체크 창 이름 설정",
             "WoW 창 제목에 포함될 키워드 (세미콜론으로 여러 개 구분)\n"
             "예: World of Warcraft;Warcraft;Firestorm",
             text=self.autoclick_focus_keywords_str,
@@ -4578,7 +4785,31 @@ class ChatOverlayWidget(QWidget):
         event.accept()
 
 
+_CRASH_LOG = None
+
+
+def install_crash_log():
+    """예외/치명적 오류를 .wow_chat_translator/crash.log 에 남김 (튕길 때 원인 확인용)."""
+    global _CRASH_LOG
+    try:
+        os.makedirs(SETTINGS_DIR, exist_ok=True)
+        path = os.path.join(SETTINGS_DIR, "crash.log")
+        mode = "w" if (os.path.exists(path) and os.path.getsize(path) > 1_000_000) else "a"
+        _CRASH_LOG = open(path, mode, buffering=1, encoding="utf-8")
+        faulthandler.enable(_CRASH_LOG, all_threads=True)
+
+        def log_exc(exc_type, exc, tb):
+            _CRASH_LOG.write(time.strftime("[%Y-%m-%d %H:%M:%S] v") + APP_VERSION + "\n"
+                             + "".join(traceback.format_exception(exc_type, exc, tb)) + "\n")
+
+        sys.excepthook = log_exc
+        threading.excepthook = lambda a: log_exc(a.exc_type, a.exc_value, a.exc_traceback)
+    except Exception:
+        pass
+
+
 def main():
+    install_crash_log()
     # 받아둔 업데이트가 있으면 (UI 뜨기 전에) 교체하고 새 버전으로 다시 실행
     if apply_pending_update():
         restart_app()
